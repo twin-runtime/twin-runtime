@@ -39,7 +39,7 @@ provisioning call**; untrusted clients must never be allowed to call it directly
 
 ## Local visual demo (Core + Edge, interactive browser)
 
-From repository root, after installing `requirements-tests.txt`:
+From repository root, after installing `requirements-reference.txt`:
 
 ```bash
 python -m examples.demo_web --port 8765

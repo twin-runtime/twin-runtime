@@ -19,14 +19,14 @@ The interactive browser demo uses a **real local Python Runtime Core and Edge re
 **Requirements:** Python 3.11 or newer. No physical robot, LLM API key, Twin.rent account or commercial service is required.
 
 1. Select **Code > Download ZIP** on GitHub and extract it, or clone the repository.
-2. Open a terminal in the **repository root**, the folder containing `requirements-tests.txt`. With **Download ZIP**, that folder is normally named **`twin-runtime-main`**. With `git clone`, it is usually **`twin-runtime`**.
-3. Create a private Python virtual environment, install test dependencies, then run the demo:
+2. Open a terminal in the **repository root**, the folder containing `requirements-reference.txt`. With **Download ZIP**, that folder is normally named **`twin-runtime-main`**. With `git clone`, it is usually **`twin-runtime`**.
+3. Create a private Python virtual environment, install reference runtime dependencies, then run the demo:
 
 **Windows (PowerShell):**
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-tests.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-reference.txt
 .\.venv\Scripts\python.exe -m examples.demo_web --port 8765
 ```
 
@@ -34,13 +34,15 @@ py -3 -m venv .venv
 
 ```bash
 python3 -m venv .venv
-./.venv/bin/python -m pip install -r requirements-tests.txt
+./.venv/bin/python -m pip install -r requirements-reference.txt
 ./.venv/bin/python -m examples.demo_web --port 8765
 ```
 
 On Debian/Ubuntu, if `python3 -m venv .venv` reports that `ensurepip` is unavailable, install the distribution's `python3-venv` package and rerun the first command. **Do not use `--break-system-packages`.**
 
 Open **http://127.0.0.1:8765** on the **same computer** and click **Run Full Scenario** for a one-click, repeatable simulation of all three modes, accepted commands and denied stale/revoked commands ending in a Suspended Session. Or click **Start session** for manual exploration. Try **Join as Identity Owner** (Bridge), then **Enter TotalMersion** for full simulated owner control of conversation and gesture. Use **Test old AI conversation lease** to verify denial, or **Simulate disconnect** for a separate fail-closed safety test. Speech is visual only; no audio is generated. Press **Ctrl+C** in the terminal to stop the server.
+
+`requirements-reference.txt` pins the reference implementation's runtime dependencies (including the local ownership lock). `requirements-tests.txt` includes that file for CI and automated tests.
 
 To run the automated tests from the repository root, using the same virtual environment:
 
@@ -320,7 +322,7 @@ The repository includes an **experimental, single-host reference implementation*
 
 **Not yet implemented:** authenticated external transports and providers, production-grade access control, actual human-presence verification, robot/OEM integration or physical safety enforcement. Open interfaces and conformance are still evolving; passing tests does not establish production readiness.
 
-### C-1 status: acquire-only reference
+### C-1 status: reference acquisition and lifecycle intents
 
 This is a partial implementation of [Accepted RFC-0004](rfcs/RFC-0004-physical-device-session-exclusivity.md), tracked in [Issue #6](https://github.com/twin-runtime/twin-runtime/issues/6).
 
@@ -329,12 +331,13 @@ This is a partial implementation of [Accepted RFC-0004](rfcs/RFC-0004-physical-d
 | Device classification | Core and Edge default to `physical`; only trusted, exact `digital` configuration bypasses device exclusivity |
 | Device acquisition | Explicit `acquire_device` uses a separately provisioned device principal; Session Policy controller rights alone do not authorize it |
 | Core enforcement | One durable slot and epoch per Edge, serialized acquire, and physical Lease issuance only for the holding Session |
+| Lifecycle | Terminal `end_session`, separately authorized holder `release_device` and `admin_revoke` create a non-free fence intent; no physical release is confirmed |
 | Edge enforcement | Install, revoke and command checks bind to one device epoch and Session per boot; cross-Session conflicts are rejected |
-| Retention and quarantine | Mode changes, suspend and revocation retain the slot; a boot, execution-class or acquirer change quarantines a held slot |
-| Device audit | Ordered `acquired`, `denied`, `fallback` and `quarantined` records; no `effective` event |
-| Deferred | Release, transfer, hold timeout, `end_session`, ACK/recovery, full Core restart reconciliation, Owner-only TotalMersion identity binding and observers |
+| Retention and quarantine | Mode changes retain the slot; suspended hold timeout and loss of all supporting Grants start fencing; transfer timeout, startup and untrusted clock quarantine retained authority |
+| Device audit | Ordered acquisition, denial, fallback, release/fence intent and quarantine events; no `released` or `effective` event |
+| Deferred | Authenticated device-wide fence/ACK/recovery, full Core restart reconciliation, Owner-only TotalMersion identity binding and observers |
 
-**Temporary limitation:** a physical Edge stays allocated to its first holding Session. There is no release API or recovery from quarantine in this slice. Persisting a slot across a Core restart does not implement the RFC's Core/Edge reconciliation. Existing databases from before C-1A+ are rejected with `database_upgrade_required`; no automatic migration is provided. Do not reset a live device's database to free a slot.
+**Temporary limitation:** release requests do not make physical devices free. The trusted host must poll `process_lifecycle_deadlines()` even when idle; the local web demo polls in its server loop; no verified safe-state ACK or quarantine recovery is implemented. Core restart is fail-closed, not the RFC's full reconciliation. A transactional migration preserves acquire-only device slots and epochs; older or inconsistent schemas are rejected with `database_upgrade_required`. Do not reset a live device's database to free a slot.
 
 The demos use separate `demo-device-admin` provisioning and call acquire explicitly. Their Reset button creates an isolated temporary simulation; it is not a device-release operation. See the [architecture implementation notes](ARCHITECTURE.md#c-1-implementation-status-acquire-only) for the local API and denial codes. The reference remains a software simulation with no claim of physical control confirmation.
 
