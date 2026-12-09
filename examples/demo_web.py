@@ -76,7 +76,8 @@ class DemoState:
             self.core.close()
             self._temporary.cleanup()
         self._temporary = tempfile.TemporaryDirectory(prefix="twin-runtime-web-")
-        self.core = RuntimeCore(Path(self._temporary.name) / "runtime.sqlite", trusted_clock=self._clock)
+        self.core = RuntimeCore(Path(self._temporary.name) / "runtime.sqlite", trusted_clock=self._clock,
+                                trusted_monotonic_clock=self._monotonic)
         self.edge_id = "edge-demo"
         self.edge_boot_id = "boot-" + uuid4().hex
         self.session_id = "session-demo"

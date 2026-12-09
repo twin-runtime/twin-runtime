@@ -39,7 +39,7 @@ class TestRuntimeCore(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / 'core.sqlite'
         self.clock = FakeClock()
-        self.core = RuntimeCore(self.path, trusted_clock=self.clock.wall)
+        self.core = RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         self.addCleanup(self.core.close)
         self.edge = EdgeFenceState('edge-1', 'boot-1',
                                    supported_control_domains=['conversation', 'gesture'],
@@ -227,7 +227,7 @@ class TestRuntimeCore(unittest.TestCase):
         self.start()
         first=self.lease();self.pump()
         self.core.close()
-        with RuntimeCore(self.path,trusted_clock=self.clock.wall) as after_restart:
+        with RuntimeCore(self.path,trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as after_restart:
             self.assertEqual(after_restart.device_slot('edge-1')['state'],'quarantined')
             self.assertEqual(after_restart.active_leases('session-1'),[])
             self.assertReason('device_state_unverified',after_restart.issue_lease,
@@ -290,7 +290,7 @@ class TestRuntimeCore(unittest.TestCase):
 
     def test_wrong_grant_subject_fails_before_session_activation(self):
         with tempfile.TemporaryDirectory() as temp, RuntimeCore(
-                Path(temp)/'core.sqlite',trusted_clock=self.clock.wall) as second:
+                Path(temp)/'core.sqlite',trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as second:
             second.register_edge('edge-x','boot-x',['conversation'],acquire_principal_id='device-admin')
             second.provision_grant(self.grant(authorized_subject='other-twin'))
             second.create_session('session-x','owner-1','twin-1',['grant-1'],'edge-x')

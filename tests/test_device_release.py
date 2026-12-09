@@ -187,7 +187,7 @@ class TestDeviceRelease(unittest.TestCase):
         self.provision()
         before = self.admin()
         self.core.close()
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as core:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as core:
             after = core.device_slot("edge-1")
             self.assertEqual(after["state"], "quarantined")
             self.assertEqual(after["device_epoch"], before["device_epoch"])

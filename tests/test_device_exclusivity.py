@@ -21,7 +21,7 @@ def _acquire_from_process(path, session_id, start, results, release):
     """Competing spawn-compatible Core startups; winner retains ownership."""
     start.wait(timeout=10)
     try:
-        with RuntimeCore(path, trusted_clock=lambda: fixtures.BASE) as core:
+        with RuntimeCore(path, trusted_clock=lambda: fixtures.BASE, trusted_monotonic_clock=lambda: 0.0) as core:
             core.acquire_device(session_id, "device-admin")
             results.put((session_id, "acquired"))
             if not release.wait(timeout=25):
@@ -188,7 +188,7 @@ class TestDeviceExclusivity(unittest.TestCase):
         self.start(acquire_device=False)
         self.second_session()
         self.assertReason("core_already_running", RuntimeCore, self.path,
-                          trusted_clock=self.clock.wall)
+                          trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         start = threading.Barrier(2)
 
         def acquire(core, session_id):
@@ -230,7 +230,7 @@ class TestDeviceExclusivity(unittest.TestCase):
             for process in processes:
                 process.join(timeout=10)
                 self.assertEqual(process.exitcode, 0)
-            with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+            with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
                 slot = restarted.device_slot("edge-1")
                 self.assertEqual((slot["state"], slot["session_id"], slot["device_epoch"]),
                                  ("quarantined", holder, 1))
@@ -247,10 +247,10 @@ class TestDeviceExclusivity(unittest.TestCase):
 
     def test_same_process_alias_and_closed_core_denied(self):
         self.assertReason("core_already_running", RuntimeCore, self.path.parent / "." / self.path.name,
-                          trusted_clock=self.clock.wall)
+                          trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         self.core.close()
         self.assertReason("core_closed", self.core.device_slot, "edge-1")
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
             self.assertEqual(restarted.device_slot("edge-1")["state"], "free")
 
     def test_acquire_rolls_back_if_device_audit_raises(self):
@@ -317,7 +317,7 @@ class TestDeviceExclusivity(unittest.TestCase):
         self.lease()
         before = self.core.device_slot("edge-1")
         self.core.close()
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
             after = restarted.device_slot("edge-1")
             self.assertEqual(after["state"], "quarantined")
             self.assertEqual(after["device_epoch"], before["device_epoch"])
@@ -484,7 +484,7 @@ class TestDeviceExclusivity(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE edges (edge_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, domains TEXT NOT NULL)")
             db.execute("INSERT INTO edges VALUES ('edge-old', 'boot-old', '[\"conversation\"]')")
-        self.assertReason("database_upgrade_required", RuntimeCore, path, trusted_clock=self.clock.wall)
+        self.assertReason("database_upgrade_required", RuntimeCore, path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         with closing(sqlite3.connect(path)) as db, db:
             self.assertEqual([row[1] for row in db.execute("PRAGMA table_info(edges)")],
                              ["edge_id", "boot_id", "domains"])
@@ -498,7 +498,7 @@ class TestDeviceExclusivity(unittest.TestCase):
             db.execute("DROP TABLE device_slots")
         self.core.close()
         self.assertReason("database_upgrade_required", RuntimeCore, self.path,
-                          trusted_clock=self.clock.wall)
+                          trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name='device_slots'").fetchall(), [])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 1)

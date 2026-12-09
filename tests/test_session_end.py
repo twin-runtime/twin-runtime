@@ -133,7 +133,7 @@ class TestSessionEnd(unittest.TestCase):
                 transfer_deadline TEXT, fence_boot_id TEXT, fence_correlation_id TEXT)""")
             db.execute("INSERT INTO device_slots SELECT * FROM lifecycle_slots")
             db.execute("DROP TABLE lifecycle_slots")
-        self.assertReason("database_upgrade_required", RuntimeCore, self.path, trusted_clock=self.clock.wall)
+        self.assertReason("database_upgrade_required", RuntimeCore, self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic)
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT state FROM device_slots WHERE edge_id='edge-1'").fetchone()[0], "held")
 
@@ -235,7 +235,7 @@ class TestSessionEnd(unittest.TestCase):
         self.core.end_session("session-1", "ender")
         before = self.core.device_slot("edge-1")
         self.core.close()
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
             slot = restarted.device_slot("edge-1")
             self.assertEqual(slot["state"], "quarantined")
             self.assertEqual(slot["device_epoch"], before["device_epoch"])
@@ -304,7 +304,7 @@ class TestSessionEnd(unittest.TestCase):
                 reason TEXT, updated_at TEXT NOT NULL)""")
             db.execute("INSERT INTO device_slots SELECT edge_id,state,session_id,device_epoch,reason,updated_at FROM lifecycle_slots")
             db.execute("DROP TABLE lifecycle_slots")
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
             after = restarted.device_slot("edge-1")
             self.assertEqual((after["state"], after["session_id"], after["device_epoch"]),
                              ("quarantined", before["session_id"], before["device_epoch"]))

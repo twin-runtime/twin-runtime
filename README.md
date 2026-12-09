@@ -19,14 +19,14 @@ The interactive browser demo uses a **real local Python Runtime Core and Edge re
 **Requirements:** Python 3.11 or newer. No physical robot, LLM API key, Twin.rent account or commercial service is required.
 
 1. Select **Code > Download ZIP** on GitHub and extract it, or clone the repository.
-2. Open a terminal in the **repository root**, the folder containing `requirements-tests.txt`. With **Download ZIP**, that folder is normally named **`twin-runtime-main`**. With `git clone`, it is usually **`twin-runtime`**.
-3. Create a private Python virtual environment, install test dependencies, then run the demo:
+2. Open a terminal in the **repository root**, the folder containing `requirements-reference.txt`. With **Download ZIP**, that folder is normally named **`twin-runtime-main`**. With `git clone`, it is usually **`twin-runtime`**.
+3. Create a private Python virtual environment, install reference runtime dependencies, then run the demo:
 
 **Windows (PowerShell):**
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-tests.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-reference.txt
 .\.venv\Scripts\python.exe -m examples.demo_web --port 8765
 ```
 
@@ -34,13 +34,15 @@ py -3 -m venv .venv
 
 ```bash
 python3 -m venv .venv
-./.venv/bin/python -m pip install -r requirements-tests.txt
+./.venv/bin/python -m pip install -r requirements-reference.txt
 ./.venv/bin/python -m examples.demo_web --port 8765
 ```
 
 On Debian/Ubuntu, if `python3 -m venv .venv` reports that `ensurepip` is unavailable, install the distribution's `python3-venv` package and rerun the first command. **Do not use `--break-system-packages`.**
 
 Open **http://127.0.0.1:8765** on the **same computer** and click **Run Full Scenario** for a one-click, repeatable simulation of all three modes, accepted commands and denied stale/revoked commands ending in a Suspended Session. Or click **Start session** for manual exploration. Try **Join as Identity Owner** (Bridge), then **Enter TotalMersion** for full simulated owner control of conversation and gesture. Use **Test old AI conversation lease** to verify denial, or **Simulate disconnect** for a separate fail-closed safety test. Speech is visual only; no audio is generated. Press **Ctrl+C** in the terminal to stop the server.
+
+`requirements-reference.txt` pins the reference implementation's runtime dependencies (including the local ownership lock). `requirements-tests.txt` includes that file for CI and automated tests.
 
 To run the automated tests from the repository root, using the same virtual environment:
 

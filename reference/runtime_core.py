@@ -15,9 +15,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Callable, Iterator
 from uuid import uuid4
 
@@ -27,6 +29,8 @@ from .schema_validation import required_format_checker
 from .core_ownership import CoreOwnership, OwnershipError, canonical_database
 
 _SCHEMA_DIR = Path(__file__).resolve().parents[1] / "spec" / "v0.1"
+# Reference in-process clock divergence budget, not an RFC or production SLA.
+_MAX_CLOCK_SKEW_SECONDS = 1.0
 _VALIDATORS = {
     kind: Draft202012Validator(json.loads((_SCHEMA_DIR / f"{kind}.schema.json").read_text()),
                                  format_checker=required_format_checker())
@@ -77,8 +81,8 @@ class RuntimeCore:
     """Single-node SQLite reference Core with transactional fencing and audit.
 
     `db_path` MUST point to a persistent file. No `:memory:` database because
-    a reboot must never reset authority generation. The wall clock is a trusted
-    test/host input; Edge separately checks its installed authority using a
+    a reboot must never reset authority generation. Both Core clocks are trusted
+    test/host inputs; Edge separately checks its installed authority using a
     monotonic clock. Device acquisition is a reference acquire-only subset;
     terminal Session end records a durable transfer intent without confirming
     physical release. Restart conservatively quarantines retained physical
@@ -86,7 +90,8 @@ class RuntimeCore:
     """
 
     def __init__(self, db_path: str | Path, *, trusted_clock: Callable[[], datetime] = _utc_now,
-                 transfer_timeout_seconds: int = 30, slot_hold_timeout_seconds: int = 60):
+                 transfer_timeout_seconds: int = 30, slot_hold_timeout_seconds: int = 60,
+                 trusted_monotonic_clock: Callable[[], float] = time.monotonic):
         if type(transfer_timeout_seconds) is not int or not 1 <= transfer_timeout_seconds <= 3600:
             raise CoreDenied("invalid_transfer_timeout")
         if type(slot_hold_timeout_seconds) is not int or not 1 <= slot_hold_timeout_seconds <= 3600:
@@ -96,6 +101,10 @@ class RuntimeCore:
         self._transfer_timeout_seconds = transfer_timeout_seconds
         self._operation_lock = threading.RLock()
         self._clock = trusted_clock
+        self._monotonic_clock = trusted_monotonic_clock
+        self._clock_anchor: tuple[datetime, float] | None = None
+        self._last_monotonic: float | None = None
+        self._operation_clock_sample: tuple[datetime, float] | None = None
         try:
             database = canonical_database(db_path)
             self.db_path = str(database)
@@ -301,32 +310,55 @@ class RuntimeCore:
                     clock_ok = self._observe_clock(db)
                     if clock_ok and maintain_held:
                         self._maintain_held_slots(db)
-                    # Time observations and safety transitions must survive a
-                    # subsequent denied request. The Core ownership lock remains held.
-                    db.commit()
+                    # Persist safety maintenance before the requested operation.
+                    # Both ownership and operation locks span this commit boundary;
+                    # a multi-writer design must not reuse it without serialization.
+                    self._commit_clock_sample(db)
                     if not clock_ok and not allow_clock_fault:
                         raise CoreDenied("clock_untrusted")
                     db.execute("BEGIN IMMEDIATE")
                 yield db
-                db.commit()
+                self._commit_clock_sample(db)
             except BaseException:
                 db.rollback()
                 raise
             finally:
                 self._operation_now = None
+                self._operation_clock_sample = None
                 db.close()
 
+    def _commit_clock_sample(self, db: sqlite3.Connection) -> None:
+        db.commit()
+        sample = self._operation_clock_sample
+        if sample is not None:
+            if self._clock_anchor is None:
+                self._clock_anchor = sample
+            self._last_monotonic = sample[1]
+            self._operation_clock_sample = None
+
     def _observe_clock(self, db: sqlite3.Connection) -> bool:
-        """Pin one trusted UTC observation per operation; never regress the watermark."""
+        """Pin one UTC observation; reject regression or excessive in-process skew."""
         row = db.execute("SELECT last_seen FROM runtime_clock WHERE singleton=1").fetchone()
         previous = _dt(row["last_seen"]) if row is not None else None
         try:
+            mono = self._monotonic_clock()
+            if type(mono) not in (int, float) or not math.isfinite(mono):
+                raise ValueError("untrusted monotonic clock")
+            if self._last_monotonic is not None and mono < self._last_monotonic:
+                raise ValueError("regressed monotonic clock")
             value = self._clock()
             if not isinstance(value, datetime) or value.utcoffset() is None:
                 raise ValueError("untrusted clock")
             observed = value.astimezone(timezone.utc)
             # Reject values that cannot represent a finite configured deadline.
             observed + timedelta(seconds=3600)
+            if self._clock_anchor is not None:
+                anchor_wall, anchor_mono = self._clock_anchor
+                # A fixed anchor prevents repeated small steps from accumulating
+                # an unbounded accepted forward jump (or stalled wall clock).
+                skew = (observed - anchor_wall).total_seconds() - (mono - anchor_mono)
+                if not math.isfinite(skew) or abs(skew) > _MAX_CLOCK_SKEW_SECONDS:
+                    raise ValueError("clock divergence")
         except Exception:
             observed = None
         if observed is None or (previous is not None and observed < previous):
@@ -337,6 +369,7 @@ class RuntimeCore:
             self._quarantine_clock_fault(db)
             return False
         self._operation_now = observed
+        self._operation_clock_sample = (observed, mono)
         db.execute("INSERT INTO runtime_clock(singleton,last_seen) VALUES(1,?) "
                    "ON CONFLICT(singleton) DO UPDATE SET last_seen=excluded.last_seen", (_stamp(observed),))
         return True

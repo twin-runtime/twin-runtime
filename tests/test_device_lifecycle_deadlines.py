@@ -31,7 +31,7 @@ class TestDeviceLifecycleDeadlines(unittest.TestCase):
     def test_hold_timeout_configuration_is_finite(self):
         for invalid in (0, -1, 3601, True, None):
             self.assertReason("invalid_slot_hold_timeout", RuntimeCore, self.path,
-                              trusted_clock=self.clock.wall, slot_hold_timeout_seconds=invalid)
+                              trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic, slot_hold_timeout_seconds=invalid)
 
     def test_hold_timeout_is_finite_and_not_extended_by_repeat(self):
         self.start("bridge")
@@ -186,11 +186,61 @@ class TestDeviceLifecycleDeadlines(unittest.TestCase):
         self.assertReason("unknown_session", self.core.end_session, "missing", "ender")
         self.core.close()
         self.clock.advance(-1)
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall) as restarted:
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.monotonic) as restarted:
             self.assertEqual(restarted.device_slot("edge-1")["reason"], "clock_untrusted")
             self.assertReason("clock_untrusted", restarted.process_lifecycle_deadlines)
             self.clock.advance(1)
             self.assertReason("device_state_unverified", restarted.acquire_device, "session-1", "device-admin")
+
+    def clock_watermark(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT last_seen FROM runtime_clock WHERE singleton=1").fetchone()[0]
+
+    def test_forward_jump_does_not_poison_durable_watermark(self):
+        self.start()
+        self.lease()
+        before = self.clock_watermark()
+        jump = runtime.timedelta(days=365 * 50)
+        self.clock.now += jump
+        self.assertReason("clock_untrusted", self.core.process_lifecycle_deadlines)
+        self.assertEqual(self.clock_watermark(), before)
+        self.assertEqual(self.core.device_slot("edge-1")["reason"], "clock_untrusted")
+        self.assertTrue(all(m["kind"] == "edge.authority_revoke"
+                            for _, m in self.core.pending_edge_updates("edge-1")))
+        self.clock.now -= jump
+        self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
+        self.assertReason("device_state_unverified", self.lease)
+
+    def test_small_forward_steps_cannot_accumulate_unbounded_skew(self):
+        self.start()
+        self.clock.now += runtime.timedelta(milliseconds=750)
+        self.core.device_slot("edge-1")
+        before = self.clock_watermark()
+        self.clock.now += runtime.timedelta(milliseconds=750)
+        self.assertReason("clock_untrusted", self.core.process_lifecycle_deadlines)
+        self.assertEqual(self.clock_watermark(), before)
+        self.clock.now -= runtime.timedelta(milliseconds=750)
+        self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
+
+    def test_stalled_wall_clock_is_fail_closed(self):
+        self.start()
+        self.clock.mono += 2
+        self.assertReason("clock_untrusted", self.core.process_lifecycle_deadlines)
+        self.clock.now += runtime.timedelta(seconds=2)
+        self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
+
+    def test_invalid_or_regressed_monotonic_clock_is_fail_closed(self):
+        self.start()
+        self.lease()
+        self.clock.advance(10)
+        self.core.process_lifecycle_deadlines()
+        before = self.clock_watermark()
+        for invalid in (None, True, float("nan"), float("inf"), self.clock.mono - 0.1):
+            with patch.object(self.core, "_monotonic_clock", return_value=invalid):
+                self.assertReason("clock_untrusted", self.core.process_lifecycle_deadlines)
+                self.assertEqual(self.clock_watermark(), before)
+        self.assertEqual(self.core.active_leases("session-1"), [])
+        self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
 
     def test_hold_deadline_and_resume_race_is_fail_closed(self):
         self.start("bridge")
