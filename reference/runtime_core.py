@@ -29,8 +29,10 @@ from .schema_validation import required_format_checker
 from .core_ownership import CoreOwnership, OwnershipError, canonical_database
 
 _SCHEMA_DIR = Path(__file__).resolve().parents[1] / "spec" / "v0.1"
-# Reference in-process clock divergence budget, not an RFC or production SLA.
+# Conservative reference policy, not normative clock synchronization or an SLA.
 _MAX_CLOCK_SKEW_SECONDS = 1.0
+_MAX_CLOCK_DRIFT_RATE = 0.0005  # 500 ppm of elapsed monotonic time
+_MAX_UNVERIFIED_STARTUP_GAP_SECONDS = 24 * 60 * 60
 _VALIDATORS = {
     kind: Draft202012Validator(json.loads((_SCHEMA_DIR / f"{kind}.schema.json").read_text()),
                                  format_checker=required_format_checker())
@@ -91,7 +93,8 @@ class RuntimeCore:
 
     def __init__(self, db_path: str | Path, *, trusted_clock: Callable[[], datetime] = _utc_now,
                  transfer_timeout_seconds: int = 30, slot_hold_timeout_seconds: int = 60,
-                 trusted_monotonic_clock: Callable[[], float] = time.monotonic):
+                 trusted_monotonic_clock: Callable[[], float] = time.monotonic,
+                 trusted_startup_clock: Callable[[], datetime] | None = None):
         if type(transfer_timeout_seconds) is not int or not 1 <= transfer_timeout_seconds <= 3600:
             raise CoreDenied("invalid_transfer_timeout")
         if type(slot_hold_timeout_seconds) is not int or not 1 <= slot_hold_timeout_seconds <= 3600:
@@ -102,9 +105,11 @@ class RuntimeCore:
         self._operation_lock = threading.RLock()
         self._clock = trusted_clock
         self._monotonic_clock = trusted_monotonic_clock
-        self._clock_anchor: tuple[datetime, float] | None = None
-        self._last_monotonic: float | None = None
-        self._operation_clock_sample: tuple[datetime, float] | None = None
+        # Optional independently verified UTC source from the trusted local
+        # host, used only for a large gap since the persisted watermark.
+        self._startup_clock = trusted_startup_clock
+        self._last_clock_sample: tuple[datetime, float, float] | None = None
+        self._operation_clock_sample: tuple[datetime, float, float] | None = None
         try:
             database = canonical_database(db_path)
             self.db_path = str(database)
@@ -331,9 +336,7 @@ class RuntimeCore:
         db.commit()
         sample = self._operation_clock_sample
         if sample is not None:
-            if self._clock_anchor is None:
-                self._clock_anchor = sample
-            self._last_monotonic = sample[1]
+            self._last_clock_sample = sample
             self._operation_clock_sample = None
 
     def _observe_clock(self, db: sqlite3.Connection) -> bool:
@@ -344,21 +347,40 @@ class RuntimeCore:
             mono = self._monotonic_clock()
             if type(mono) not in (int, float) or not math.isfinite(mono):
                 raise ValueError("untrusted monotonic clock")
-            if self._last_monotonic is not None and mono < self._last_monotonic:
-                raise ValueError("regressed monotonic clock")
             value = self._clock()
             if not isinstance(value, datetime) or value.utcoffset() is None:
                 raise ValueError("untrusted clock")
             observed = value.astimezone(timezone.utc)
             # Reject values that cannot represent a finite configured deadline.
             observed + timedelta(seconds=3600)
-            if self._clock_anchor is not None:
-                anchor_wall, anchor_mono = self._clock_anchor
-                # A fixed anchor prevents repeated small steps from accumulating
-                # an unbounded accepted forward jump (or stalled wall clock).
-                skew = (observed - anchor_wall).total_seconds() - (mono - anchor_mono)
-                if not math.isfinite(skew) or abs(skew) > _MAX_CLOCK_SKEW_SECONDS:
+            debt = 0.0
+            if self._last_clock_sample is not None:
+                last_wall, last_mono, last_debt = self._last_clock_sample
+                elapsed = mono - last_mono
+                if not math.isfinite(elapsed) or elapsed < 0:
+                    raise ValueError("regressed or invalid monotonic clock")
+                skew = (observed - last_wall).total_seconds() - elapsed
+                allowance = elapsed * _MAX_CLOCK_DRIFT_RATE
+                # Bound both an individual jump and accumulated signed skew.
+                # Time permits bounded clock drift, not unlimited per-call jitter.
+                # Opposite-sign drift may cancel; unused allowance is not banked.
+                if not math.isfinite(skew) or abs(skew) > _MAX_CLOCK_SKEW_SECONDS + allowance:
                     raise ValueError("clock divergence")
+                balance = last_debt + skew
+                debt = math.copysign(max(0.0, abs(balance) - allowance), balance)
+                if abs(debt) > _MAX_CLOCK_SKEW_SECONDS:
+                    raise ValueError("accumulated clock divergence")
+            elif previous is not None and (
+                    (observed - previous).total_seconds() > _MAX_UNVERIFIED_STARTUP_GAP_SECONDS):
+                # Elapsed monotonic time across boots is not known. Refuse a
+                # large startup gap unless an independently verified trusted
+                # host UTC source corroborates this sample. A large legitimate
+                # downtime and a bad clock cannot otherwise be distinguished.
+                verified = self._startup_clock() if self._startup_clock is not None else None
+                if not isinstance(verified, datetime) or verified.utcoffset() is None:
+                    raise ValueError("startup clock unverified")
+                if abs((observed - verified.astimezone(timezone.utc)).total_seconds()) > _MAX_CLOCK_SKEW_SECONDS:
+                    raise ValueError("startup clock divergence")
         except Exception:
             observed = None
         if observed is None or (previous is not None and observed < previous):
@@ -369,7 +391,7 @@ class RuntimeCore:
             self._quarantine_clock_fault(db)
             return False
         self._operation_now = observed
-        self._operation_clock_sample = (observed, mono)
+        self._operation_clock_sample = (observed, mono, debt)
         db.execute("INSERT INTO runtime_clock(singleton,last_seen) VALUES(1,?) "
                    "ON CONFLICT(singleton) DO UPDATE SET last_seen=excluded.last_seen", (_stamp(observed),))
         return True

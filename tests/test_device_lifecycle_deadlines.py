@@ -242,6 +242,75 @@ class TestDeviceLifecycleDeadlines(unittest.TestCase):
         self.assertEqual(self.core.active_leases("session-1"), [])
         self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
 
+    def test_bounded_clock_drift_does_not_accumulate_lifetime_fault(self):
+        for sign in (-1, 1):
+            # Two hours at 200 ppm: exceeds the old fixed one-second budget.
+            for _ in range(120):
+                self.clock.mono += 60
+                self.clock.now += runtime.timedelta(seconds=60 + sign * 0.012)
+                self.core.process_lifecycle_deadlines()
+            self.assertEqual(self.clock_watermark(), runtime.iso(self.clock.now))
+
+    def test_excessive_rate_accumulates_debt_and_is_rejected(self):
+        self.start()
+        self.clock.mono += 10
+        self.clock.now += runtime.timedelta(seconds=10.6)
+        self.core.process_lifecycle_deadlines()
+        before = self.clock_watermark()
+        self.clock.mono += 10
+        self.clock.now += runtime.timedelta(seconds=10.6)
+        self.assertReason("clock_untrusted", self.core.process_lifecycle_deadlines)
+        self.assertEqual(self.clock_watermark(), before)
+        self.assertEqual(self.core.device_slot("edge-1")["state"], "quarantined")
+
+    def test_forward_jump_after_restart_is_rejected_until_clock_corrected(self):
+        self.start()
+        self.lease()
+        before = self.clock_watermark()
+        self.core.close()
+        jump = runtime.timedelta(days=365 * 50)
+        self.clock.now += jump
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.monotonic) as restarted:
+            self.assertEqual(self.clock_watermark(), before)
+            self.assertReason("clock_untrusted", restarted.process_lifecycle_deadlines)
+            self.assertEqual(restarted.device_slot("edge-1")["state"], "quarantined")
+            self.assertEqual(self.clock_watermark(), before)
+            self.clock.now -= jump
+            restarted.process_lifecycle_deadlines()
+            self.assertReason("device_state_unverified", restarted.acquire_device,
+                              "session-1", "device-admin")
+
+    def test_large_startup_gap_requires_independently_verified_utc(self):
+        self.start()
+        before = self.clock_watermark()
+        self.core.close()
+        actual_time = self.clock.now
+        self.clock.advance(2 * 24 * 60 * 60)
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.monotonic,
+                         trusted_startup_clock=lambda: actual_time) as rejected:
+            self.assertReason("clock_untrusted", rejected.process_lifecycle_deadlines)
+            self.assertEqual(self.clock_watermark(), before)
+        verified_time = self.clock.now
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.monotonic,
+                         trusted_startup_clock=lambda: verified_time) as restarted:
+            restarted.process_lifecycle_deadlines()
+            self.assertEqual(self.clock_watermark(), runtime.iso(verified_time))
+            self.assertEqual(restarted.device_slot("edge-1")["state"], "quarantined")
+            self.assertEqual(restarted.active_leases("session-1"), [])
+
+    def test_normal_restart_gap_does_not_require_extra_clock(self):
+        self.start()
+        self.core.close()
+        self.clock.advance(3600)
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.monotonic) as restarted:
+            restarted.process_lifecycle_deadlines()
+            self.assertEqual(self.clock_watermark(), runtime.iso(self.clock.now))
+            self.assertEqual(restarted.device_slot("edge-1")["state"], "quarantined")
+
     def test_hold_deadline_and_resume_race_is_fail_closed(self):
         self.start("bridge")
         self.core.owner_disconnected("session-1")
