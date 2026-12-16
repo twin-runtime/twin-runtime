@@ -144,12 +144,14 @@ class TestCommandAuthorization(unittest.TestCase):
         self.assertTrue(self.edge.accept_from_authenticated_core(install(ttl=1000)))
         self.clock.advance(1.1)
         self.assertEqual(self.edge.install_authority(install(seq=2, ttl=1500)), (False, "expired"))
+        self.assertEqual(self.edge.snapshot("session-1", "conversation").retirement_reason, "expired")
         self.assertTrue(self.edge.accept_from_authenticated_core(install(gen=12, lease="lease-c")))
 
     def test_duplicate_command_id_rejected_across_renewal(self):
         self.assertTrue(self.edge.accept_from_authenticated_core(install()))
         self.assertEqual(self.edge.check_command(command(), "human-1"), (True, "accepted"))
-        self.assertTrue(self.edge.accept_from_authenticated_core(install(seq=2)))
+        self.assertTrue(self.edge.accept_from_authenticated_core(
+            install(seq=2, until="2026-11-09T15:10:01Z")))
         self.assertEqual(self.edge.check_command(command(), "human-1"), (False, "duplicate_command"))
 
     def test_old_boot_command_rejected_after_restart(self):
