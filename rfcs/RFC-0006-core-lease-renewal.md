@@ -1,6 +1,6 @@
 # RFC-0006: Bounded Core Control Lease Renewal
 
-**Status:** Draft
+**Status:** Accepted
 **Date:** 2026-12-16
 **Target:** v0.1 experimental reference implementation
 **Scope Issue:** [Issue #13](https://github.com/twin-runtime/twin-runtime/issues/13) (related physical-device context: [Issue #6](https://github.com/twin-runtime/twin-runtime/issues/6))
