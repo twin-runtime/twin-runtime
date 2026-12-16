@@ -6,9 +6,10 @@ trusted UTC clock, supply a fresh authenticated boot epoch, enforce physical
 OEM safety separately, and arrange the Core registration/revocation protocol.
 This class does not forward commands to hardware or prove transport identity.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import threading
 import time
@@ -37,6 +38,8 @@ class Watermark:
     lease_valid_until: datetime | None = None
     deadline_mono: float | None = None
     device_epoch: int | None = None
+    max_local_ttl_ms: int | None = None
+    retirement_reason: str | None = None
 
 
 class EdgeFenceState:
@@ -50,7 +53,20 @@ class EdgeFenceState:
     authority for one device epoch and Session; transfer is not implemented.
 
     `trusted_wall_clock` MUST return aware UTC datetime when synchronized, or
-    None when not trusted. With None, installations and commands fail closed.
+    None when not trusted. An observed clock failure or regression retires all
+    installed generations for this boot; recovery needs fresh authority.
+    Any observed backward step is a fault, without tolerance. A corrected
+    clock after a forward UTC jump may prevent new installs until it reaches
+    the last trusted observation or the host establishes a fresh registered
+    boot with trustworthy time. Never reuse a boot to bypass this check.
+    The host monotonic clock must report seconds with sufficient precision
+    to represent local deadlines; UTC/expiry comparisons use datetime's
+    microsecond resolution. Insufficient deadline precision fails closed.
+    The existing Edge wire schema has no upper TTL limit. The reference
+    deadline is bounded by the trusted absolute expiry as well as local TTL;
+    any schema-level TTL maximum is a separate protocol decision.
+    Observed expiry retires the affected generation. This is observation-driven
+    reference enforcement, not a hardware watchdog or safe-state confirmation.
     No network authentication is performed by this class.
     """
 
@@ -78,6 +94,7 @@ class EdgeFenceState:
         self._marks: dict[tuple[str, str], Watermark] = {}
         self._seen_commands: dict[tuple[str, str], set[str]] = {}
         self._device_mark: tuple[int, str] | None = None
+        self._last_clock_sample: tuple[datetime, float] | None = None
 
     @property
     def execution_class(self) -> str:
@@ -98,16 +115,55 @@ class EdgeFenceState:
                 return "device_epoch_conflict"
         return None
 
-    def _trusted_now(self) -> datetime | None:
-        if self._trusted_wall_clock is None:
-            return None
+    def _retire(self, key: tuple[str, str], reason: str) -> None:
+        """Under _lock, retain the watermark and first local retirement reason."""
+        mark = self._marks[key]
+        if mark.kind == "edge.authority_install" and mark.retirement_reason is None:
+            self._marks[key] = replace(mark, retirement_reason=reason)
+
+    def _clock_sample(self) -> tuple[float, datetime, float] | None:
+        """Under _lock, observe one conservative, nonregressing clock sample."""
         try:
-            now = self._trusted_wall_clock()
-            if now is None or not isinstance(now, datetime) or now.utcoffset() is None:
-                return None
-            return now.astimezone(timezone.utc)
-        except (ValueError, TypeError, OSError):
+            before = self._monotonic_clock()
+            if self._trusted_wall_clock is None:
+                raise ValueError("untrusted UTC clock")
+            wall = self._trusted_wall_clock()
+            if not isinstance(wall, datetime) or wall.utcoffset() is None:
+                raise ValueError("untrusted UTC clock")
+            wall = wall.astimezone(timezone.utc)
+            after = self._monotonic_clock()
+            if any(type(value) not in (int, float) or not math.isfinite(value)
+                   for value in (before, after)):
+                raise ValueError("untrusted monotonic clock")
+            if any(float(value) != value for value in (before, after)):
+                raise ValueError("monotonic clock cannot be represented safely")
+            before, after = float(before), float(after)
+            if after < before:
+                raise ValueError("monotonic clock regressed during observation")
+            if self._last_clock_sample is not None:
+                last_wall, last_mono = self._last_clock_sample
+                if wall < last_wall or before < last_mono:
+                    raise ValueError("clock regressed")
+        except Exception:
+            # Clock providers are trusted local inputs, shared across every
+            # domain. Do not retain only the generation that detected the fault.
+            for key in self._marks:
+                self._retire(key, "clock_untrusted")
             return None
+        self._last_clock_sample = (wall, after)
+        return before, wall, after
+
+    def _expiry_denial(self, key: tuple[str, str],
+                       wall: datetime, mono: float) -> str | None:
+        """Under _lock, retire the matching installed generation if expired."""
+        mark = self._marks[key]
+        if mark.retirement_reason is not None:
+            return mark.retirement_reason
+        if (mark.deadline_mono is None or mark.lease_valid_until is None or
+                mono >= mark.deadline_mono or wall >= mark.lease_valid_until):
+            self._retire(key, "expired")
+            return "expired"
+        return None
 
     @staticmethod
     def _parse_utc(timestamp: str) -> datetime | None:
@@ -158,14 +214,8 @@ class EdgeFenceState:
                     return False, "stale_installation"
                 if (message.get("lease_id"), message.get("controller_id")) != (previous.lease_id, previous.controller_id):
                     return False, "lease_mismatch"
-                # An expired generation cannot be revived by a delayed renewal.
-                previous_wall = self._trusted_now()
-                if previous_wall is None:
-                    return False, "clock_untrusted"
-                if (previous.deadline_mono is None or previous.lease_valid_until is None or
-                    self._monotonic_clock() >= previous.deadline_mono or
-                    previous_wall >= previous.lease_valid_until):
-                    return False, "expired"
+                if previous.retirement_reason is not None:
+                    return False, previous.retirement_reason
             elif seq != 1:
                 return False, "stale_installation"
 
@@ -173,20 +223,46 @@ class EdgeFenceState:
                 # Reject older generation's Lease reuse, including across revocation.
                 if previous is not None and gen > previous.generation and message["lease_id"] == previous.lease_id:
                     return False, "lease_reused"
-                wall_now = self._trusted_now()
-                if wall_now is None:
-                    return False, "clock_untrusted"
                 until = self._parse_utc(message["lease_valid_until"])
                 if until is None:
                     return False, "malformed"
+                # Schema-valid integral JSON numbers have the same numeric TTL.
+                ttl_ms = int(message["max_local_ttl_ms"])
+                sample = self._clock_sample()
+                if sample is None:
+                    return False, "clock_untrusted"
+                before, wall_now, after = sample
+                # Even an eligible higher-generation proposal can observe the
+                # old generation's expiry. Keep that local fact if the proposed
+                # install then fails, without blocking a legitimate replacement.
+                denial = None
+                if previous is not None and previous.kind == "edge.authority_install":
+                    denial = self._expiry_denial(key, wall_now, after)
+                if previous is not None and gen == previous.generation:
+                    # Check the old authorization before the extension fields.
+                    # Expiry or a clock fault cannot be undone by this message.
+                    if denial is not None:
+                        return False, denial
+                    if ttl_ms != previous.max_local_ttl_ms:
+                        return False, "ttl_mismatch"
+                    if until <= previous.lease_valid_until:
+                        return False, "expiry_not_extended"
+                    ttl_ms = previous.max_local_ttl_ms
                 remaining = (until - wall_now).total_seconds()
                 if remaining <= 0:
                     return False, "expired"
-                ttl = message["max_local_ttl_ms"] / 1000.0
-                mono_now = self._monotonic_clock()
-                deadline = mono_now + min(ttl, remaining)
+                # The UTC bound is finite. Cap before division so an unusually
+                # large schema-valid integer TTL cannot overflow float conversion.
+                duration = remaining if ttl_ms >= remaining * 1000 else ttl_ms / 1000.0
+                deadline = before + duration
+                # Do not let floating-point rounding extend the authorized
+                # interval, including when a clock has insufficient precision.
+                if math.isfinite(deadline) and deadline - before > duration:
+                    deadline = math.nextafter(deadline, -math.inf)
+                if not math.isfinite(deadline) or after >= deadline:
+                    return False, "expired"
                 mark = Watermark(gen, seq, kind, message["lease_id"], message["controller_id"], until, deadline,
-                                 device_epoch=device_epoch)
+                                 device_epoch=device_epoch, max_local_ttl_ms=ttl_ms)
                 if previous is None or gen != previous.generation:
                     self._seen_commands[key] = set()
             else:
@@ -229,12 +305,15 @@ class EdgeFenceState:
                 return False, "stale_generation"
             if envelope["lease_id"] != mark.lease_id or authenticated_controller_id != mark.controller_id:
                 return False, "lease_mismatch"
-            wall_now = self._trusted_now()
-            if wall_now is None:
+            if mark.retirement_reason is not None:
+                return False, mark.retirement_reason
+            sample = self._clock_sample()
+            if sample is None:
                 return False, "clock_untrusted"
-            if (mark.lease_valid_until is None or mark.deadline_mono is None or
-                self._monotonic_clock() >= mark.deadline_mono or wall_now >= mark.lease_valid_until):
-                return False, "expired"
+            _, wall_now, after = sample
+            denial = self._expiry_denial(key, wall_now, after)
+            if denial is not None:
+                return False, denial
             already_seen = self._seen_commands.setdefault(key, set())
             if envelope["command_id"] in already_seen:
                 return False, "duplicate_command"

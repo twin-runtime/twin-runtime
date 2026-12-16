@@ -91,8 +91,10 @@ class TestEdgeFencing(unittest.TestCase):
 
     def test_delayed_same_generation_renewal_rejected(self):
         self.assertTrue(self.edge.accept_from_authenticated_core(install(11, 1)))
-        self.assertTrue(self.edge.accept_from_authenticated_core(install(11, 3)))
-        self.assertFalse(self.edge.accept_from_authenticated_core(install(11, 2)))
+        newest = {**install(11, 3), "lease_valid_until": "2099-11-09T16:00:02Z"}
+        earlier = {**install(11, 2), "lease_valid_until": "2099-11-09T16:00:01Z"}
+        self.assertTrue(self.edge.accept_from_authenticated_core(newest))
+        self.assertEqual(self.edge.install_authority(earlier), (False, "stale_installation"))
 
     def test_renewal_cannot_swap_controller(self):
         self.assertTrue(self.edge.accept_from_authenticated_core(install(11, 1)))
