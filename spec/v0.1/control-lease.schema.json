@@ -70,7 +70,20 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 9007199254740991
+    },
+    "renewal_window_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000
+    },
+    "last_authorized_at": {
+      "type": "string",
+      "format": "date-time"
     }
+  },
+  "dependentRequired": {
+    "renewal_window_ms": ["last_authorized_at"],
+    "last_authorized_at": ["renewal_window_ms"]
   },
   "required": [
     "lease_id",

@@ -33,6 +33,7 @@ _SCHEMA_DIR = Path(__file__).resolve().parents[1] / "spec" / "v0.1"
 _MAX_CLOCK_SKEW_SECONDS = 1.0
 _MAX_CLOCK_DRIFT_RATE = 0.0005  # 500 ppm of elapsed monotonic time
 _MAX_UNVERIFIED_STARTUP_GAP_SECONDS = 24 * 60 * 60
+_MAX_GENERATION = 2**53 - 1
 _VALIDATORS = {
     kind: Draft202012Validator(json.loads((_SCHEMA_DIR / f"{kind}.schema.json").read_text()),
                                  format_checker=required_format_checker())
@@ -276,8 +277,86 @@ class RuntimeCore:
             # The first observation upgrades a legacy store. All retained
             # non-free slots are still quarantined before accepting new work.
             self._observe_clock(db)
+            self._validate_startup_authority(db)
+            self._retire_restarted_digital_renewals(db)
             self._quarantine_retained_authority(db)
             db.execute("DELETE FROM device_hold_deadlines")
+
+    @staticmethod
+    def _opt_in_record(lease: dict) -> bool:
+        """Classify both persisted markers together; never reinterpret corruption as legacy."""
+        has_window = "renewal_window_ms" in lease
+        has_time = "last_authorized_at" in lease
+        if has_window != has_time:
+            raise CoreDenied("lease_record_invalid")
+        if not has_window:
+            return False
+        if not _VALIDATORS["control-lease"].is_valid(lease):
+            raise CoreDenied("lease_record_invalid")
+        window, sequence, generation, ttl = (
+            lease["renewal_window_ms"], lease["installation_sequence"],
+            lease["generation"], lease["max_local_ttl_ms"])
+        if (any(type(x) is not int for x in (window, sequence, generation, ttl))
+                or not 1 <= window <= min(ttl, 60000)
+                or not 1 <= sequence <= _MAX_GENERATION
+                or not 1 <= generation <= _MAX_GENERATION
+                or "device_epoch" in lease):
+            raise CoreDenied("lease_record_invalid")
+        try:
+            issued, authorized, until = (_dt(lease[key]) for key in
+                                          ("issued_at", "last_authorized_at", "valid_until"))
+            if not (issued <= authorized < until <= authorized + timedelta(milliseconds=window)):
+                raise ValueError("invalid renewal window")
+            if sequence == 1 and issued != authorized:
+                raise ValueError("invalid initial authorization")
+        except (ValueError, TypeError, OverflowError, KeyError) as error:
+            raise CoreDenied("lease_record_invalid") from error
+        return True
+
+    def _validate_startup_authority(self, db: sqlite3.Connection) -> None:
+        active = {}
+        for row in db.execute("SELECT * FROM leases").fetchall():
+            try:
+                lease = json.loads(row["record"])
+                if not isinstance(lease, dict):
+                    raise ValueError("invalid record")
+                opted = self._opt_in_record(lease)
+                if opted and (lease["session_id"] != row["session_id"]
+                              or lease["control_domain"] != row["control_domain"]
+                              or lease["lease_id"] != row["lease_id"]):
+                    raise CoreDenied("lease_record_invalid")
+                if lease["status"] == "active":
+                    key = (row["session_id"], row["control_domain"])
+                    if key in active:
+                        raise CoreDenied("lease_record_invalid")
+                    active[key] = lease
+            except (ValueError, TypeError, KeyError) as error:
+                raise CoreDenied("lease_record_invalid") from error
+        for key, lease in active.items():
+            counter = db.execute("SELECT current_generation FROM lease_generations "
+                                 "WHERE session_id=? AND control_domain=?", key).fetchone()
+            generation = lease.get("generation")
+            if (counter is None or type(counter[0]) is not int
+                    or type(generation) is not int
+                    or not 1 <= generation <= _MAX_GENERATION
+                    or counter[0] != generation):
+                raise CoreDenied("lease_record_invalid")
+            if counter[0] >= _MAX_GENERATION:
+                raise CoreDenied("generation_exhausted")
+        for row in db.execute("SELECT * FROM lease_generations").fetchall():
+            if type(row["current_generation"]) is not int or not 1 <= row["current_generation"] <= _MAX_GENERATION:
+                raise CoreDenied("lease_record_invalid")
+
+    def _retire_restarted_digital_renewals(self, db: sqlite3.Connection) -> None:
+        for row in db.execute("SELECT record FROM leases").fetchall():
+            lease = json.loads(row["record"])
+            if lease["status"] != "active" or not self._opt_in_record(lease):
+                continue
+            edge = self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",
+                                         (lease["edge_id"],)).fetchone(), "edge")
+            if edge["execution_class"] != "digital":
+                raise CoreDenied("lease_record_invalid")
+            self._revoke_lease(db, lease, "core_restarted", "operation_" + uuid4().hex)
 
     def _quarantine_retained_authority(self, db: sqlite3.Connection) -> None:
         # No persisted physical holder is verified merely by opening its database.
@@ -616,14 +695,16 @@ class RuntimeCore:
         db.execute("INSERT INTO edge_outbox(edge_id,payload) VALUES(?,?)", (edge_id, _json(payload)))
 
     @staticmethod
-    def _next_generation(db: sqlite3.Connection, sid: str, domain: str) -> int:
-        db.execute("""INSERT INTO lease_generations(session_id,control_domain,current_generation)
-                      VALUES(?,?,1) ON CONFLICT(session_id,control_domain) DO UPDATE
-                      SET current_generation=current_generation+1""", (sid,domain))
-        value = db.execute("SELECT current_generation FROM lease_generations WHERE session_id=? AND control_domain=?",
-                           (sid,domain)).fetchone()["current_generation"]
-        if value > 2**53-1:
+    def _next_generation(db: sqlite3.Connection, sid: str, domain: str, *, issuing: bool = False) -> int:
+        row = db.execute("SELECT current_generation FROM lease_generations WHERE session_id=? AND control_domain=?",
+                         (sid, domain)).fetchone()
+        previous = row["current_generation"] if row else 0
+        if type(previous) is not int or previous < 0 or previous >= (_MAX_GENERATION - 1 if issuing else _MAX_GENERATION):
             raise CoreDenied("generation_exhausted")
+        value = previous + 1
+        db.execute("""INSERT INTO lease_generations(session_id,control_domain,current_generation)
+                      VALUES(?,?,?) ON CONFLICT(session_id,control_domain) DO UPDATE
+                      SET current_generation=excluded.current_generation""", (sid, domain, value))
         return value
 
     @staticmethod
@@ -637,9 +718,25 @@ class RuntimeCore:
     def _revoke_lease(self, db: sqlite3.Connection, lease: dict, reason: str, corr: str) -> None:
         if lease["status"] != "active":
             return
+        opted = self._opt_in_record(lease)
+        counter = db.execute("SELECT current_generation FROM lease_generations "
+                             "WHERE session_id=? AND control_domain=?",
+                             (lease["session_id"], lease["control_domain"])).fetchone()
+        if counter is None or counter[0] != lease["generation"]:
+            raise CoreDenied("lease_record_invalid")
+        gen = self._next_generation(db, lease["session_id"], lease["control_domain"])
         lease["status"] = "revoked"
         db.execute("UPDATE leases SET record=? WHERE lease_id=?", (_json(lease),lease["lease_id"]))
-        gen = self._next_generation(db, lease["session_id"], lease["control_domain"])
+        if opted:
+            # Retire only pending installs for the revoked authority, never a
+            # different scope or the higher-generation revoke that follows.
+            for row in db.execute("SELECT update_id,payload FROM edge_outbox WHERE edge_id=? AND acknowledged=0",
+                                  (lease["edge_id"],)).fetchall():
+                payload = json.loads(row["payload"])
+                if (payload.get("kind") == "edge.authority_install"
+                        and all(payload.get(key) == lease[key] for key in
+                                ("lease_id", "session_id", "control_domain", "generation", "edge_id", "edge_boot_id"))):
+                    db.execute("UPDATE edge_outbox SET acknowledged=1 WHERE update_id=?", (row["update_id"],))
         edge = self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",(lease["edge_id"],)).fetchone(), "edge")
         self._enqueue(db, lease["edge_id"],{
             "kind":"edge.authority_revoke","edge_id":lease["edge_id"],
@@ -1236,13 +1333,16 @@ class RuntimeCore:
 
     def issue_lease(self, session_id: str, controller_id: str, authenticated_controller_id: str,
                     control_domain: str, representation_grant_id: str, *,
-                    requested_seconds: int = 30, max_local_ttl_ms: int = 1500) -> dict:
+                    requested_seconds: int = 30, max_local_ttl_ms: int = 1500,
+                    renewable: bool = False) -> dict:
         """Trusted host MUST authenticate controller_id. Returns leased authority for audit/debug."""
         if not controller_id or authenticated_controller_id!=controller_id:
             raise CoreDenied("controller_mismatch")
         if (type(requested_seconds) is not int or not 1<=requested_seconds<=3600 or
             type(max_local_ttl_ms) is not int or not 1<=max_local_ttl_ms<=60000):
             raise CoreDenied("invalid_lease_timeout")
+        if type(renewable) is not bool:
+            raise CoreDenied("invalid_renewable")
         with self._transaction(maintain_held=True) as db:
             session=self._session(db,session_id)
             if session["status"]=="ended":
@@ -1262,27 +1362,45 @@ class RuntimeCore:
             edge=self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",(session["edge_id"],)).fetchone(),"edge")
             slot=self._device_guard(db,session['edge_id'],
                                     session_id if edge['execution_class']=='physical' else None)
+            if renewable and (mode != "autonomous" or edge["execution_class"] != "digital"
+                              or slot["state"] != "free" or slot["device_epoch"] != 0):
+                raise CoreDenied("renewal_mode_unsupported")
             if control_domain not in json.loads(edge["domains"]):
                 raise CoreDenied("domain_unsupported")
             now=self._now()
-            until=min(now+timedelta(seconds=requested_seconds),_dt(grant["valid_until"]))
+            window = min(requested_seconds * 1000, max_local_ttl_ms) if renewable else None
+            until=min(now+timedelta(milliseconds=window) if renewable else now+timedelta(seconds=requested_seconds),
+                      _dt(grant["valid_until"]))
             if until<=now:
                 raise CoreDenied("grant_expired")
             corr="operation_"+uuid4().hex
             previous=[x for x in self._lease_records(db,session_id,domain=control_domain) if x["status"]=="active"]
             if len(previous)>1:
                 raise CoreDenied("multiple_active_leases_detected")
+            counter = db.execute("SELECT current_generation FROM lease_generations WHERE session_id=? AND control_domain=?",
+                                 (session_id, control_domain)).fetchone()
+            current = counter[0] if counter else 0
+            if previous and previous[0]["generation"] != current:
+                raise CoreDenied("lease_record_invalid")
+            if type(current) is not int or current < 0 or current > _MAX_GENERATION:
+                raise CoreDenied("lease_record_invalid")
+            if ((previous and current > _MAX_GENERATION - 3)
+                    or (not previous and current > _MAX_GENERATION - 2)):
+                raise CoreDenied("generation_exhausted")
             for lease in previous:
                 self._revoke_lease(db,lease,"replaced",corr)
-            generation=self._next_generation(db,session_id,control_domain)
+            generation=self._next_generation(db,session_id,control_domain,issuing=True)
             lease={"lease_id":"lease_"+uuid4().hex,"session_id":session_id,
                    "representation_grant_id":representation_grant_id,"controller_id":controller_id,
                    "control_domain":control_domain,"issued_at":_stamp(now),"valid_until":_stamp(until),
                    "status":"active","generation":generation,"installation_sequence":1,
                    "edge_id":edge["edge_id"],"edge_boot_id":edge["boot_id"],
                    "max_local_ttl_ms":max_local_ttl_ms,
+                   **({"renewal_window_ms":window,"last_authorized_at":_stamp(now)} if renewable else {}),
                    **({'device_epoch':slot['device_epoch']} if edge['execution_class']=='physical' else {})}
             _validate("control-lease",lease)
+            if renewable:
+                self._opt_in_record(lease)
             db.execute("INSERT INTO leases(lease_id,session_id,control_domain,record) VALUES(?,?,?,?)",
                        (lease["lease_id"],session_id,control_domain,_json(lease)))
             self._enqueue(db,edge["edge_id"],{
@@ -1300,6 +1418,115 @@ class RuntimeCore:
                             data={"previous_controller_id":previous[0]["controller_id"],"new_controller_id":controller_id},
                             lease_id=lease["lease_id"],control_domain=control_domain)
             return lease
+
+    def renew_lease(self, lease_id: str, authenticated_controller_id: str, *,
+                    expected_installation_sequence: int) -> dict:
+        """Authorize one opt-in digital renewal; Edge delivery remains separate."""
+        if not isinstance(lease_id, str) or not lease_id:
+            raise CoreDenied("unknown_lease")
+        if not isinstance(authenticated_controller_id, str) or not authenticated_controller_id:
+            raise CoreDenied("controller_mismatch")
+        if type(expected_installation_sequence) is not int or not 1 <= expected_installation_sequence <= _MAX_GENERATION:
+            raise CoreDenied("lease_sequence_mismatch")
+        with self._transaction(maintain_held=True) as db:
+            # Maintenance from the first observation has committed. Observe
+            # again under the same lock, commit new safety transitions, then
+            # start the short authorization mutation transaction.
+            clock_ok = self._observe_clock(db)
+            if clock_ok:
+                self._maintain_held_slots(db)
+            self._commit_clock_sample(db)
+            if not clock_ok:
+                raise CoreDenied("clock_untrusted")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM leases WHERE lease_id=?", (lease_id,)).fetchone()
+            if row is None:
+                raise CoreDenied("unknown_lease")
+            try:
+                lease = json.loads(row["record"])
+            except (ValueError, TypeError) as error:
+                raise CoreDenied("controller_mismatch") from error
+            if not isinstance(lease, dict) or lease.get("controller_id") != authenticated_controller_id:
+                raise CoreDenied("controller_mismatch")
+            if not self._opt_in_record(lease):
+                raise CoreDenied("lease_not_renewable")
+            if (lease["lease_id"] != row["lease_id"] or lease["session_id"] != row["session_id"]
+                    or lease["control_domain"] != row["control_domain"]):
+                raise CoreDenied("lease_record_invalid")
+            if lease["installation_sequence"] != expected_installation_sequence:
+                raise CoreDenied("lease_sequence_mismatch")
+            if lease["status"] != "active":
+                raise CoreDenied("lease_not_active")
+            if lease["installation_sequence"] >= _MAX_GENERATION:
+                raise CoreDenied("installation_sequence_exhausted")
+            now = self._now()
+            if now >= _dt(lease["valid_until"]):
+                raise CoreDenied("lease_expired")
+            session = self._session(db, lease["session_id"])
+            if session["status"] != "active" or session["presence_mode"] != "autonomous":
+                raise CoreDenied("renewal_mode_unsupported")
+            if session["edge_id"] != lease["edge_id"]:
+                raise CoreDenied("lease_record_invalid")
+            policy, compliance = self._context(db, session, "autonomous")
+            grant = self._grant_for(db, session, lease["representation_grant_id"],
+                                    "autonomous", lease["control_domain"])
+            if lease["control_domain"] not in compliance["allowed_control_domains"]:
+                raise CoreDenied("compliance_domain_denied")
+            if not any(auth["controller_id"] == authenticated_controller_id
+                       and "autonomous" in auth["allowed_presence_modes"]
+                       and lease["control_domain"] in auth["allowed_control_domains"]
+                       for auth in policy["controller_authorizations"]):
+                raise CoreDenied("controller_not_authorized")
+            edge = self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",
+                                         (lease["edge_id"],)).fetchone(), "edge")
+            slot = self._device_guard(db, lease["edge_id"])
+            if (edge["execution_class"] != "digital" or edge["boot_id"] != lease["edge_boot_id"]
+                    or slot["state"] != "free" or slot["device_epoch"] != 0
+                    or lease["control_domain"] not in json.loads(edge["domains"])):
+                raise CoreDenied("renewal_mode_unsupported")
+            scope = self._lease_records(db, lease["session_id"], domain=lease["control_domain"])
+            if len([item for item in scope if item["status"] == "active"]) != 1:
+                raise CoreDenied("lease_record_invalid")
+            counter = db.execute("SELECT current_generation FROM lease_generations "
+                                 "WHERE session_id=? AND control_domain=?",
+                                 (lease["session_id"], lease["control_domain"])).fetchone()
+            if (counter is None or counter[0] != lease["generation"]
+                    or lease["generation"] > _MAX_GENERATION - 1):
+                raise CoreDenied("lease_record_invalid")
+            old_until = _dt(lease["valid_until"])
+            until = min(now + timedelta(milliseconds=lease["renewal_window_ms"]),
+                        _dt(grant["valid_until"]))
+            if until <= old_until:
+                raise CoreDenied("lease_not_extendable")
+            updated = dict(lease, valid_until=_stamp(until), last_authorized_at=_stamp(now),
+                           installation_sequence=expected_installation_sequence + 1)
+            self._opt_in_record(updated)
+            db.execute("UPDATE leases SET record=? WHERE lease_id=?", (_json(updated), lease_id))
+            self._enqueue(db, edge["edge_id"], {
+                "kind": "edge.authority_install", "edge_id": edge["edge_id"],
+                "edge_boot_id": edge["boot_id"], "session_id": lease["session_id"],
+                "control_domain": lease["control_domain"], "generation": lease["generation"],
+                "installation_sequence": updated["installation_sequence"], "lease_id": lease_id,
+                "controller_id": authenticated_controller_id, "lease_valid_until": updated["valid_until"],
+                "max_local_ttl_ms": lease["max_local_ttl_ms"],
+            })
+            self._audit(db, lease["session_id"], "lease.renewed", "operation_" + uuid4().hex,
+                        lease_id=lease_id, controller_id=authenticated_controller_id,
+                        grant_id=lease["representation_grant_id"], control_domain=lease["control_domain"],
+                        data={"prior_sequence": expected_installation_sequence,
+                              "new_sequence": updated["installation_sequence"],
+                              "prior_valid_until": lease["valid_until"],
+                              "valid_until": updated["valid_until"], "generation": lease["generation"],
+                              "renewal_window_ms": lease["renewal_window_ms"],
+                              "max_local_ttl_ms": lease["max_local_ttl_ms"],
+                              "last_authorized_at": updated["last_authorized_at"],
+                              "edge_id": edge["edge_id"], "edge_boot_id": edge["boot_id"],
+                              "session_policy_id": policy["policy_id"],
+                              "session_policy_version": policy["version"],
+                              "compliance_policy_id": compliance["policy_id"],
+                              "compliance_policy_version": compliance["version"],
+                              "outcome": "core_authorized"})
+            return updated
 
     def revoke_grant(self, grant_id: str) -> None:
         """Revoke local authority and queue Edge updates for the trusted integration."""
