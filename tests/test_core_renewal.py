@@ -1,4 +1,4 @@
-"""RFC-0006 digital reference renewal acceptance tests (7.3a)."""
+"""RFC-0006 reference renewal acceptance tests."""
 import json
 import sqlite3
 import tempfile
@@ -28,7 +28,9 @@ class Clock:
         self.wall_now += timedelta(seconds=seconds)
         self.mono_now += seconds
 
-class TestCoreRenewal(unittest.TestCase):
+class RenewalAcceptance:
+    physical = False
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -37,9 +39,12 @@ class TestCoreRenewal(unittest.TestCase):
         self.core = RuntimeCore(self.path, trusted_clock=self.clock.wall,
                                 trusted_monotonic_clock=self.clock.mono)
         self.addCleanup(self.core.close)
-        self.core.register_edge('edge', 'boot', ['conversation','gesture'], execution_class='digital')
+        execution_class = 'physical' if self.physical else 'digital'
+        self.core.register_edge('edge', 'boot', ['conversation','gesture'], execution_class=execution_class,
+                                acquire_principal_id='device-admin' if self.physical else None,
+                                simulated_physical_renewal=self.physical)
         self.edge = EdgeFenceState('edge', 'boot', supported_control_domains=['conversation','gesture'],
-                                   execution_class='digital', monotonic_clock=self.clock.mono, trusted_wall_clock=self.clock.wall)
+                                   execution_class=execution_class, monotonic_clock=self.clock.mono, trusted_wall_clock=self.clock.wall)
         self.grant = {
             'grant_id': 'grant', 'provider_id': 'provider', 'owner_id': 'owner',
             'authorized_subject': 'twin', 'valid_from': stamp(BASE-timedelta(minutes=1)),
@@ -61,6 +66,8 @@ class TestCoreRenewal(unittest.TestCase):
         self.core.set_policies('session', self.policy, self.compliance)
         self.core.prepare_session('session')
         self.core.activate_session('session', 'autonomous')
+        if self.physical:
+            self.core.acquire_device('session', 'device-admin')
 
     def issue(self, **kw):
         return self.core.issue_lease('session','ai','ai','conversation','grant', **kw)
@@ -100,6 +107,17 @@ class TestCoreRenewal(unittest.TestCase):
         self.core.set_policies(sid, policy, compliance)
         self.core.prepare_session(sid)
         self.core.activate_session(sid, 'autonomous')
+
+    def add_independent_session(self,sid):
+        eid = 'edge'
+        if self.physical:
+            eid = 'edge-'+sid
+            self.core.register_edge(eid,'boot',['conversation','gesture'],execution_class='physical',
+                                    acquire_principal_id='device-admin',simulated_physical_renewal=True)
+        self.add_session(sid,edge=eid)
+        if self.physical:
+            self.core.acquire_device(sid,'device-admin')
+        return eid
 
     def test_three_renewals_keep_identity_and_dedup(self):
         first=self.issue(requested_seconds=10, max_local_ttl_ms=1500, renewable=True)
@@ -160,32 +178,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.clock.tick(1.6)
         self.deny('lease_expired',self.renew,updated)
 
-    def test_replacement_discards_opt_in_pending_updates(self):
-        self.add_session('unrelated')
-        unrelated = self.core.issue_lease('unrelated', 'ai', 'ai', 'conversation',
-                                           'grant', renewable=True)
-        lease=self.issue(renewable=True)
-        self.clock.tick(.5)
-        self.renew(lease)
-        newer=self.issue()
-        self.assertGreater(newer['generation'],lease['generation'])
-        pending=[msg for _,msg in self.pending() if msg['session_id']=='session']
-        self.assertEqual([x['kind'] for x in pending],['edge.authority_revoke','edge.authority_install'])
-        self.assertEqual([msg['installation_sequence'] for _,msg in self.pending()
-                          if msg['session_id']=='unrelated'], [1])
-        self.assertEqual(self.record(unrelated['lease_id'])['status'], 'active')
-        self.deny('lease_not_active',self.renew,dict(lease,installation_sequence=2))
-
-    def test_restart_retires_only_opt_in_digital(self):
-        lease=self.issue(renewable=True)
-        self.core.close()
-        with RuntimeCore(self.path,trusted_clock=self.clock.wall,
-                         trusted_monotonic_clock=self.clock.mono) as restarted:
-            self.assertEqual(restarted.active_leases('session'),[])
-            self.assertEqual(self.record(lease['lease_id'])['status'],'revoked')
-            self.assertEqual([m['kind'] for _,m in restarted.pending_edge_updates('edge')],
-                             ['edge.authority_revoke'])
-
     def test_corrupt_opt_in_record_and_partial_marker_fail_closed(self):
         lease=self.issue(renewable=True)
         self.mutate(lease['lease_id'],lambda x: x.pop('last_authorized_at'))
@@ -195,29 +187,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.deny('lease_record_invalid', RuntimeCore,self.path,
                   trusted_clock=self.clock.wall,trusted_monotonic_clock=self.clock.mono)
 
-    def test_digital_only_and_bridge_denied(self):
-        # Permit live modes in the surrounding policies so the renewal gate
-        # itself, rather than policy validation, makes the decision.
-        self.grant['allowed_presence_modes'] += ['bridge', 'totalmersion']
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute('UPDATE grants SET record=? WHERE grant_id=?',
-                       (json.dumps(self.grant), 'grant'))
-        self.policy['controller_authorizations'][0]['allowed_presence_modes'] += ['bridge', 'totalmersion']
-        self.policy['human_liveness_timeout_ms'] = 2000
-        self.compliance['allowed_presence_modes'] += ['bridge', 'totalmersion']
-        self.policy['version'] = '2'
-        self.compliance['version'] = '2'
-        self.core.set_policies('session', self.policy, self.compliance)
-        self.core.activate_session('session', 'autonomous')
-        for mode in ('bridge', 'totalmersion'):
-            with self.subTest(mode=mode):
-                self.core.change_mode('session', mode, owner_presence_confirmed=True)
-                self.deny('renewal_mode_unsupported', self.issue, renewable=True)
-        self.core.change_mode('session', 'autonomous')
-        self.core.register_edge('edge','boot',['conversation','gesture'],execution_class='physical',acquire_principal_id='device-admin')
-        self.core.activate_session('session','autonomous')
-        self.core.acquire_device('session','device-admin')
-        self.deny('renewal_mode_unsupported',self.issue,renewable=True)
 
     def test_startup_rejects_malformed_legacy_generation_and_counter(self):
         lease = self.issue()
@@ -270,150 +239,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.deny('installation_sequence_exhausted', self.core.renew_lease,
                   newer['lease_id'], 'ai', expected_installation_sequence=2**53-1)
         self.assertEqual(self.record(newer['lease_id'])['installation_sequence'], 2**53-1)
-
-    def test_active_max_startup_and_replacement_reserve(self):
-        lease = self.issue()
-        self.core.close()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            obj = self.record(lease['lease_id'])
-            obj['generation'] = 2**53-1
-            db.execute('UPDATE leases SET record=? WHERE lease_id=?',
-                       (json.dumps(obj), lease['lease_id']))
-            db.execute('UPDATE lease_generations SET current_generation=? '
-                       'WHERE session_id=? AND control_domain=?', (2**53-1, 'session', 'conversation'))
-        self.deny('generation_exhausted', RuntimeCore, self.path,
-                  trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.mono)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            obj['generation'] = (2**53-1)-3
-            db.execute('UPDATE leases SET record=? WHERE lease_id=?',
-                       (json.dumps(obj), lease['lease_id']))
-            db.execute('UPDATE lease_generations SET current_generation=? '
-                       'WHERE session_id=? AND control_domain=?', ((2**53-1)-3, 'session', 'conversation'))
-        self.core = RuntimeCore(self.path, trusted_clock=self.clock.wall,
-                                trusted_monotonic_clock=self.clock.mono)
-        self.addCleanup(self.core.close)
-        replacement = self.issue()
-        self.assertEqual(replacement['generation'], (2**53-1)-1)
-        self.core.revoke_session_control('session')
-        with closing(sqlite3.connect(self.path)) as db:
-            generation = db.execute('SELECT current_generation FROM lease_generations '
-                                    'WHERE session_id=? AND control_domain=?',
-                                    ('session', 'conversation')).fetchone()[0]
-        self.assertEqual(generation, 2**53-1)
-
-    def test_two_digital_sessions_have_independent_renewal_and_outbox(self):
-        self.add_session('other')
-        first = self.issue(renewable=True)
-        other = self.core.issue_lease('other', 'ai', 'ai', 'conversation', 'grant', renewable=True)
-        self.clock.tick(.4)
-        self.renew(first)
-        self.assertEqual(self.record(other['lease_id']), other)
-        self.assertEqual([msg['installation_sequence'] for _, msg in self.pending()
-                          if msg['session_id']=='other'], [1])
-        self.core.revoke_session_control('session')
-        self.assertEqual(self.record(other['lease_id'])['status'], 'active')
-        self.assertEqual(self.core.renew_lease(other['lease_id'], 'ai',
-                         expected_installation_sequence=1)['installation_sequence'], 2)
-
-    def test_invalidation_before_and_after_renewal(self):
-        operations = ('grant', 'mode', 'end', 'control')
-        for operation in operations:
-            for order in ('before', 'after'):
-                sid = f'{operation}-{order}'
-                gid = f'grant-{sid}'
-                self.add_session(sid, grant=gid, live=(operation=='mode'))
-                self.core.provision_session_end(sid, 'session-admin')
-                lease = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', gid,
-                                              renewable=True)
-                self.clock.tick(.01)
-                if order=='after':
-                    lease = self.core.renew_lease(lease['lease_id'], 'ai',
-                             expected_installation_sequence=1)
-                if operation=='grant':
-                    self.core.revoke_grant(gid)
-                elif operation=='mode':
-                    self.core.change_mode(sid, 'bridge', owner_presence_confirmed=True)
-                elif operation=='end':
-                    self.core.end_session(sid, 'session-admin')
-                else:
-                    self.core.revoke_session_control(sid)
-                self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
-                self.assertFalse(any(msg['kind']=='edge.authority_install'
-                                     for _,msg in self.pending() if msg['session_id']==sid))
-                self.deny('lease_not_active', self.core.renew_lease,
-                          lease['lease_id'], 'ai',
-                          expected_installation_sequence=lease['installation_sequence'])
-
-    def test_issue_renew_race_both_orders_and_failed_replacement_rollback(self):
-        for first_operation in ('issue', 'renew'):
-            sid = 'race-'+first_operation
-            self.add_session(sid)
-            lease = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant', renewable=True)
-            self.clock.tick(.1)
-            entered, release, contender = threading.Event(), threading.Event(), threading.Event()
-            results = {}
-            original_context = self.core._context
-            def paused_context(db, session, mode):
-                if threading.current_thread().name == first_operation+'-first' and session['session_id']==sid:
-                    entered.set()
-                    if not release.wait(3):
-                        raise AssertionError('first worker was never released')
-                return original_context(db, session, mode)
-            def run(operation, first=False):
-                if not first:
-                    contender.set()
-                try:
-                    if operation=='issue':
-                        results[operation] = self.core.issue_lease(
-                            sid, 'ai', 'ai', 'conversation', 'grant')
-                    else:
-                        results[operation] = self.core.renew_lease(
-                            lease['lease_id'], 'ai', expected_installation_sequence=1)
-                except CoreDenied as error:
-                    results[operation] = error.reason
-            self.core._context = paused_context
-            second_operation = 'renew' if first_operation=='issue' else 'issue'
-            first = threading.Thread(target=run, name=first_operation+'-first',
-                                     args=(first_operation, True))
-            second = threading.Thread(target=run, name=second_operation+'-second',
-                                      args=(second_operation,))
-            try:
-                first.start()
-                self.assertTrue(entered.wait(3))
-                second.start()
-                self.assertTrue(contender.wait(3))
-            finally:
-                release.set()
-                first.join(3)
-                if second.ident is not None:
-                    second.join(3)
-                self.core._context = original_context
-            self.assertFalse(first.is_alive() or second.is_alive())
-            self.assertIsInstance(results['issue'], dict)
-            if first_operation=='issue':
-                self.assertEqual(results['renew'], 'lease_not_active')
-            else:
-                self.assertEqual(results['renew']['installation_sequence'], 2)
-            self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
-            self.assertEqual([msg['kind'] for _,msg in self.pending() if msg['session_id']==sid],
-                             ['edge.authority_revoke', 'edge.authority_install'])
-
-        sid = 'failed-replacement'
-        self.add_session(sid)
-        live = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant', renewable=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute('CREATE TRIGGER reject_replacement BEFORE INSERT ON events '
-                       "WHEN json_extract(NEW.record,'$.event_type')='lease.issued' "
-                       f"AND json_extract(NEW.record,'$.session_id')='{sid}' "
-                       "BEGIN SELECT RAISE(ABORT,'forced failure'); END")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant')
-        self.assertEqual(self.record(live['lease_id'])['status'], 'active')
-        self.assertEqual([msg['installation_sequence'] for _,msg in self.pending()
-                          if msg['session_id']==sid and msg['kind']=='edge.authority_install'], [1])
-        self.clock.tick(.2)
-        self.assertEqual(self.core.renew_lease(live['lease_id'], 'ai',
-                         expected_installation_sequence=1)['installation_sequence'], 2)
 
     def test_second_clock_maintenance_persists_on_cas_denial(self):
         lease = self.issue(renewable=True)
@@ -495,19 +320,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.assertEqual([msg['kind'] for _,msg in self.pending()],['edge.authority_revoke'])
         self.deny('lease_not_active',self.renew,lease)
 
-    def test_edge_reboot_and_late_install_fail_closed(self):
-        lease=self.issue(renewable=True)
-        update_id,msg=self.pending()[0]
-        self.assertEqual(self.install(msg),(True,'accepted'))
-        self.core.acknowledge_edge_update(update_id,'edge')
-        self.clock.tick(1.51)
-        self.assertFalse(self.edge.check_command({
-            'command_id':'old','session_id':'session','control_domain':'conversation',
-            'lease_id':lease['lease_id'],'controller_id':'ai','lease_generation':lease['generation'],
-            'issued_at':stamp(self.clock.wall_now),'payload':{'text':'hello'}},'ai')[0])
-        self.core.register_edge('edge','boot-next',['conversation','gesture'],execution_class='digital')
-        self.assertEqual(self.record(lease['lease_id'])['status'],'revoked')
-        self.assertEqual([m['kind'] for _,m in self.pending()],['edge.authority_revoke'])
 
     def test_atomic_rollback_on_event_failure(self):
         lease=self.issue(renewable=True)
@@ -556,39 +368,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.assertEqual([msg['installation_sequence'] for _,msg in self.pending()
                           if msg['kind']=='edge.authority_install'], [1])
 
-    def test_reused_boot_and_lost_response_reconciliation(self):
-        lease = self.issue(renewable=True)
-        self.clock.tick(.2)
-        updated = self.renew(lease)
-        self.deny('lease_sequence_mismatch', self.renew, lease)
-        self.assertEqual(self.record(lease['lease_id']), updated)
-        self.core.register_edge('edge', 'boot-next', ['conversation','gesture'],
-                                execution_class='digital')
-        self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
-        self.deny('edge_boot_epoch_reused', self.core.register_edge,
-                  'edge', 'boot', ['conversation','gesture'], execution_class='digital')
-        self.deny('lease_not_active', self.renew, updated)
-
-    def test_restart_mixed_digital_and_physical_authority(self):
-        opt_in = self.issue(renewable=True)
-        self.add_session('legacy')
-        legacy = self.core.issue_lease('legacy', 'ai', 'ai', 'conversation', 'grant')
-        self.core.register_edge('physical', 'boot-p', ['conversation'],
-                                execution_class='physical', acquire_principal_id='device-admin')
-        self.add_session('physical-session', edge='physical')
-        self.core.acquire_device('physical-session', 'device-admin')
-        self.core.close()
-        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
-                         trusted_monotonic_clock=self.clock.mono) as restarted:
-            self.assertEqual(self.record(opt_in['lease_id'])['status'], 'revoked')
-            self.assertEqual(self.record(legacy['lease_id'])['status'], 'active')
-            with closing(sqlite3.connect(self.path)) as db:
-                state = db.execute('SELECT state FROM device_slots WHERE edge_id=?',
-                                   ('physical',)).fetchone()[0]
-            self.assertEqual(state, 'quarantined')
-            self.assertEqual(restarted.active_leases('legacy')[0]['lease_id'],
-                             legacy['lease_id'])
-
     def test_renewal_rechecks_scope_boot_grant_and_edge_class(self):
         lease = self.issue(renewable=True)
         original = self.record(lease['lease_id'])
@@ -608,8 +387,15 @@ class TestCoreRenewal(unittest.TestCase):
             changed = dict(self.grant, restrictions={'unknown_scope': True})
             db.execute('UPDATE grants SET record=? WHERE grant_id=?',
                        (json.dumps(changed), 'grant'))
-        self.deny('unknown_grant_restrictions', self.renew, lease)
-        self.assertEqual(self.record(lease['lease_id']), original)
+        if self.physical:
+            # Loss of the last supporting Grant fences the physical holder
+            # during maintenance before renewal authorization.
+            self.deny('lease_not_active', self.renew, lease)
+            self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
+            self.assertEqual(self.core.device_slot('edge')['state'], 'transferring')
+        else:
+            self.deny('unknown_grant_restrictions', self.renew, lease)
+            self.assertEqual(self.record(lease['lease_id']), original)
 
     def test_second_clock_observation_cannot_renew_expired_authority(self):
         lease=self.issue(renewable=True)
@@ -641,12 +427,6 @@ class TestCoreRenewal(unittest.TestCase):
         self.assertEqual(self.core.session_snapshot('session')['session_status'],'suspended')
         self.assertFalse(any(m['kind']=='edge.authority_install' for _,m in self.pending()))
 
-    def test_restart_retains_legacy_digital_path(self):
-        lease=self.issue()
-        self.core.close()
-        with RuntimeCore(self.path,trusted_clock=self.clock.wall,
-                         trusted_monotonic_clock=self.clock.mono) as restarted:
-            self.assertEqual(restarted.active_leases('session')[0]['lease_id'],lease['lease_id'])
 
     def test_domain_renewal_leaves_other_scope_and_generation_alone(self):
         first=self.issue(renewable=True)
@@ -683,5 +463,264 @@ class TestCoreRenewal(unittest.TestCase):
         for value in (True, 1.0, 0, 2**53):
             self.deny('lease_sequence_mismatch',self.renew,lease,seq=value)
         self.deny('unknown_lease',self.core.renew_lease,[], 'ai',expected_installation_sequence=1)
+
+    def test_issue_renew_race_both_orders_and_failed_replacement_rollback(self):
+        for first_operation in ('issue', 'renew'):
+            sid = 'race-'+first_operation
+            eid = self.add_independent_session(sid)
+            lease = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant', renewable=True)
+            self.clock.tick(.1)
+            entered, release, contender = threading.Event(), threading.Event(), threading.Event()
+            results = {}
+            original_context = self.core._context
+            def paused_context(db, session, mode):
+                if threading.current_thread().name == first_operation+'-first' and session['session_id']==sid:
+                    entered.set()
+                    if not release.wait(3):
+                        raise AssertionError('first worker was never released')
+                return original_context(db, session, mode)
+            def run(operation, first=False):
+                if not first:
+                    contender.set()
+                try:
+                    if operation=='issue':
+                        results[operation] = self.core.issue_lease(
+                            sid, 'ai', 'ai', 'conversation', 'grant')
+                    else:
+                        results[operation] = self.core.renew_lease(
+                            lease['lease_id'], 'ai', expected_installation_sequence=1)
+                except CoreDenied as error:
+                    results[operation] = error.reason
+            self.core._context = paused_context
+            second_operation = 'renew' if first_operation=='issue' else 'issue'
+            first = threading.Thread(target=run, name=first_operation+'-first',
+                                     args=(first_operation, True))
+            second = threading.Thread(target=run, name=second_operation+'-second',
+                                      args=(second_operation,))
+            try:
+                first.start()
+                self.assertTrue(entered.wait(3))
+                second.start()
+                self.assertTrue(contender.wait(3))
+            finally:
+                release.set()
+                first.join(3)
+                if second.ident is not None:
+                    second.join(3)
+                self.core._context = original_context
+            self.assertFalse(first.is_alive() or second.is_alive())
+            self.assertIsInstance(results['issue'], dict)
+            if first_operation=='issue':
+                self.assertEqual(results['renew'], 'lease_not_active')
+            else:
+                self.assertEqual(results['renew']['installation_sequence'], 2)
+            self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
+            self.assertEqual([msg['kind'] for _,msg in self.core.pending_edge_updates(eid) if msg['session_id']==sid],
+                             ['edge.authority_revoke', 'edge.authority_install'])
+
+        sid = 'failed-replacement'
+        eid = self.add_independent_session(sid)
+        live = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant', renewable=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('CREATE TRIGGER reject_replacement BEFORE INSERT ON events '
+                       "WHEN json_extract(NEW.record,'$.event_type')='lease.issued' "
+                       f"AND json_extract(NEW.record,'$.session_id')='{sid}' "
+                       "BEGIN SELECT RAISE(ABORT,'forced failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.core.issue_lease(sid, 'ai', 'ai', 'conversation', 'grant')
+        self.assertEqual(self.record(live['lease_id'])['status'], 'active')
+        self.assertEqual([msg['installation_sequence'] for _,msg in self.core.pending_edge_updates(eid)
+                          if msg['session_id']==sid and msg['kind']=='edge.authority_install'], [1])
+        self.clock.tick(.2)
+        self.assertEqual(self.core.renew_lease(live['lease_id'], 'ai',
+                         expected_installation_sequence=1)['installation_sequence'], 2)
+
+class TestCoreRenewal(RenewalAcceptance, unittest.TestCase):
+    def test_replacement_discards_opt_in_pending_updates(self):
+        self.add_session('unrelated')
+        unrelated = self.core.issue_lease('unrelated', 'ai', 'ai', 'conversation',
+                                           'grant', renewable=True)
+        lease=self.issue(renewable=True)
+        self.clock.tick(.5)
+        self.renew(lease)
+        newer=self.issue()
+        self.assertGreater(newer['generation'],lease['generation'])
+        pending=[msg for _,msg in self.pending() if msg['session_id']=='session']
+        self.assertEqual([x['kind'] for x in pending],['edge.authority_revoke','edge.authority_install'])
+        self.assertEqual([msg['installation_sequence'] for _,msg in self.pending()
+                          if msg['session_id']=='unrelated'], [1])
+        self.assertEqual(self.record(unrelated['lease_id'])['status'], 'active')
+        self.deny('lease_not_active',self.renew,dict(lease,installation_sequence=2))
+
+
+    def test_restart_retires_only_opt_in_digital(self):
+        lease=self.issue(renewable=True)
+        self.core.close()
+        with RuntimeCore(self.path,trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.mono) as restarted:
+            self.assertEqual(restarted.active_leases('session'),[])
+            self.assertEqual(self.record(lease['lease_id'])['status'],'revoked')
+            self.assertEqual([m['kind'] for _,m in restarted.pending_edge_updates('edge')],
+                             ['edge.authority_revoke'])
+
+
+    def test_digital_only_and_bridge_denied(self):
+        # Permit live modes in the surrounding policies so the renewal gate
+        # itself, rather than policy validation, makes the decision.
+        self.grant['allowed_presence_modes'] += ['bridge', 'totalmersion']
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('UPDATE grants SET record=? WHERE grant_id=?',
+                       (json.dumps(self.grant), 'grant'))
+        self.policy['controller_authorizations'][0]['allowed_presence_modes'] += ['bridge', 'totalmersion']
+        self.policy['human_liveness_timeout_ms'] = 2000
+        self.compliance['allowed_presence_modes'] += ['bridge', 'totalmersion']
+        self.policy['version'] = '2'
+        self.compliance['version'] = '2'
+        self.core.set_policies('session', self.policy, self.compliance)
+        self.core.activate_session('session', 'autonomous')
+        for mode in ('bridge', 'totalmersion'):
+            with self.subTest(mode=mode):
+                self.core.change_mode('session', mode, owner_presence_confirmed=True)
+                self.deny('renewal_mode_unsupported', self.issue, renewable=True)
+        self.core.change_mode('session', 'autonomous')
+        self.core.register_edge('edge','boot',['conversation','gesture'],execution_class='physical',acquire_principal_id='device-admin')
+        self.core.activate_session('session','autonomous')
+        self.core.acquire_device('session','device-admin')
+        self.deny('renewal_mode_unsupported',self.issue,renewable=True)
+
+
+    def test_active_max_startup_and_replacement_reserve(self):
+        lease = self.issue()
+        self.core.close()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            obj = self.record(lease['lease_id'])
+            obj['generation'] = 2**53-1
+            db.execute('UPDATE leases SET record=? WHERE lease_id=?',
+                       (json.dumps(obj), lease['lease_id']))
+            db.execute('UPDATE lease_generations SET current_generation=? '
+                       'WHERE session_id=? AND control_domain=?', (2**53-1, 'session', 'conversation'))
+        self.deny('generation_exhausted', RuntimeCore, self.path,
+                  trusted_clock=self.clock.wall, trusted_monotonic_clock=self.clock.mono)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            obj['generation'] = (2**53-1)-3
+            db.execute('UPDATE leases SET record=? WHERE lease_id=?',
+                       (json.dumps(obj), lease['lease_id']))
+            db.execute('UPDATE lease_generations SET current_generation=? '
+                       'WHERE session_id=? AND control_domain=?', ((2**53-1)-3, 'session', 'conversation'))
+        self.core = RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                                trusted_monotonic_clock=self.clock.mono)
+        self.addCleanup(self.core.close)
+        replacement = self.issue()
+        self.assertEqual(replacement['generation'], (2**53-1)-1)
+        self.core.revoke_session_control('session')
+        with closing(sqlite3.connect(self.path)) as db:
+            generation = db.execute('SELECT current_generation FROM lease_generations '
+                                    'WHERE session_id=? AND control_domain=?',
+                                    ('session', 'conversation')).fetchone()[0]
+        self.assertEqual(generation, 2**53-1)
+
+
+    def test_two_digital_sessions_have_independent_renewal_and_outbox(self):
+        self.add_session('other')
+        first = self.issue(renewable=True)
+        other = self.core.issue_lease('other', 'ai', 'ai', 'conversation', 'grant', renewable=True)
+        self.clock.tick(.4)
+        self.renew(first)
+        self.assertEqual(self.record(other['lease_id']), other)
+        self.assertEqual([msg['installation_sequence'] for _, msg in self.pending()
+                          if msg['session_id']=='other'], [1])
+        self.core.revoke_session_control('session')
+        self.assertEqual(self.record(other['lease_id'])['status'], 'active')
+        self.assertEqual(self.core.renew_lease(other['lease_id'], 'ai',
+                         expected_installation_sequence=1)['installation_sequence'], 2)
+
+
+    def test_invalidation_before_and_after_renewal(self):
+        operations = ('grant', 'mode', 'end', 'control')
+        for operation in operations:
+            for order in ('before', 'after'):
+                sid = f'{operation}-{order}'
+                gid = f'grant-{sid}'
+                self.add_session(sid, grant=gid, live=(operation=='mode'))
+                self.core.provision_session_end(sid, 'session-admin')
+                lease = self.core.issue_lease(sid, 'ai', 'ai', 'conversation', gid,
+                                              renewable=True)
+                self.clock.tick(.01)
+                if order=='after':
+                    lease = self.core.renew_lease(lease['lease_id'], 'ai',
+                             expected_installation_sequence=1)
+                if operation=='grant':
+                    self.core.revoke_grant(gid)
+                elif operation=='mode':
+                    self.core.change_mode(sid, 'bridge', owner_presence_confirmed=True)
+                elif operation=='end':
+                    self.core.end_session(sid, 'session-admin')
+                else:
+                    self.core.revoke_session_control(sid)
+                self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
+                self.assertFalse(any(msg['kind']=='edge.authority_install'
+                                     for _,msg in self.pending() if msg['session_id']==sid))
+                self.deny('lease_not_active', self.core.renew_lease,
+                          lease['lease_id'], 'ai',
+                          expected_installation_sequence=lease['installation_sequence'])
+
+
+    def test_edge_reboot_and_late_install_fail_closed(self):
+        lease=self.issue(renewable=True)
+        update_id,msg=self.pending()[0]
+        self.assertEqual(self.install(msg),(True,'accepted'))
+        self.core.acknowledge_edge_update(update_id,'edge')
+        self.clock.tick(1.51)
+        self.assertFalse(self.edge.check_command({
+            'command_id':'old','session_id':'session','control_domain':'conversation',
+            'lease_id':lease['lease_id'],'controller_id':'ai','lease_generation':lease['generation'],
+            'issued_at':stamp(self.clock.wall_now),'payload':{'text':'hello'}},'ai')[0])
+        self.core.register_edge('edge','boot-next',['conversation','gesture'],execution_class='digital')
+        self.assertEqual(self.record(lease['lease_id'])['status'],'revoked')
+        self.assertEqual([m['kind'] for _,m in self.pending()],['edge.authority_revoke'])
+
+
+    def test_reused_boot_and_lost_response_reconciliation(self):
+        lease = self.issue(renewable=True)
+        self.clock.tick(.2)
+        updated = self.renew(lease)
+        self.deny('lease_sequence_mismatch', self.renew, lease)
+        self.assertEqual(self.record(lease['lease_id']), updated)
+        self.core.register_edge('edge', 'boot-next', ['conversation','gesture'],
+                                execution_class='digital')
+        self.assertEqual(self.record(lease['lease_id'])['status'], 'revoked')
+        self.deny('edge_boot_epoch_reused', self.core.register_edge,
+                  'edge', 'boot', ['conversation','gesture'], execution_class='digital')
+        self.deny('lease_not_active', self.renew, updated)
+
+
+    def test_restart_mixed_digital_and_physical_authority(self):
+        opt_in = self.issue(renewable=True)
+        self.add_session('legacy')
+        legacy = self.core.issue_lease('legacy', 'ai', 'ai', 'conversation', 'grant')
+        self.core.register_edge('physical', 'boot-p', ['conversation'],
+                                execution_class='physical', acquire_principal_id='device-admin')
+        self.add_session('physical-session', edge='physical')
+        self.core.acquire_device('physical-session', 'device-admin')
+        self.core.close()
+        with RuntimeCore(self.path, trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.mono) as restarted:
+            self.assertEqual(self.record(opt_in['lease_id'])['status'], 'revoked')
+            self.assertEqual(self.record(legacy['lease_id'])['status'], 'active')
+            with closing(sqlite3.connect(self.path)) as db:
+                state = db.execute('SELECT state FROM device_slots WHERE edge_id=?',
+                                   ('physical',)).fetchone()[0]
+            self.assertEqual(state, 'quarantined')
+            self.assertEqual(restarted.active_leases('legacy')[0]['lease_id'],
+                             legacy['lease_id'])
+
+
+    def test_restart_retains_legacy_digital_path(self):
+        lease=self.issue()
+        self.core.close()
+        with RuntimeCore(self.path,trusted_clock=self.clock.wall,
+                         trusted_monotonic_clock=self.clock.mono) as restarted:
+            self.assertEqual(restarted.active_leases('session')[0]['lease_id'],lease['lease_id'])
+
 
 if __name__=='__main__': unittest.main()

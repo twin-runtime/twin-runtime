@@ -341,6 +341,12 @@ This is a partial implementation of [Accepted RFC-0004](rfcs/RFC-0004-physical-d
 
 The demos use separate `demo-device-admin` provisioning and call acquire explicitly. Their Reset button creates an isolated temporary simulation; it is not a device-release operation. See the [architecture implementation notes](ARCHITECTURE.md#c-1-implementation-status-acquire-only) for the local API and denial codes. The reference remains a software simulation with no claim of physical control confirmation.
 
+### Bounded Control Lease renewal (RFC-0006)
+
+The reference Core supports opt-in renewal in Autonomous Sessions on digital Edges and explicitly enrolled **simulated physical-class** Edges. For a simulator, the trusted local host registers its boot with `execution_class="physical"` and `simulated_physical_renewal=True` and provisions a separate acquisition principal. It must acquire the physical slot before issuing a Lease with `renewable=True`. Enrollment defaults to disabled, is bound to the registered boot and is local to the Core instance. Re-registering without enrollment invalidates existing authority for that Edge. Restart revokes retained renewable Leases and preserves physical quarantine.
+
+Call `renew_lease(lease_id, authenticated_controller_id, expected_installation_sequence=sequence)` before expiry. Success extends bounded Core authorization and queues an install using the unchanged Lease identity, generation and physical device epoch. Installation and command execution are separate Edge decisions. A simulator enrollment is a trusted host assertion and provides no hardware detection, verified release, or physical safety certification. See [RFC-0006](rfcs/RFC-0006-core-lease-renewal.md) for the contract.
+
 Next milestones: make the demo easy to run and independently review, then prototype an external AI-controller adapter and one independently verifiable robotics/transport integration.
 
 ---
