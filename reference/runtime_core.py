@@ -104,6 +104,9 @@ class RuntimeCore:
         self._operation_now: datetime | None = None
         self._transfer_timeout_seconds = transfer_timeout_seconds
         self._operation_lock = threading.RLock()
+        # Trusted host must explicitly enroll each simulated physical boot.
+        # Enrollment is local to this Core instance and is never persisted.
+        self._simulated_physical_boots: dict[str, str] = {}
         self._clock = trusted_clock
         self._monotonic_clock = trusted_monotonic_clock
         # Optional independently verified UTC source from the trusted local
@@ -278,7 +281,7 @@ class RuntimeCore:
             # non-free slots are still quarantined before accepting new work.
             self._observe_clock(db)
             self._validate_startup_authority(db)
-            self._retire_restarted_digital_renewals(db)
+            self._retire_restarted_renewals(db)
             self._quarantine_retained_authority(db)
             db.execute("DELETE FROM device_hold_deadlines")
 
@@ -300,7 +303,9 @@ class RuntimeCore:
                 or not 1 <= window <= min(ttl, 60000)
                 or not 1 <= sequence <= _MAX_GENERATION
                 or not 1 <= generation <= _MAX_GENERATION
-                or "device_epoch" in lease):
+                or ("device_epoch" in lease and
+                    (type(lease["device_epoch"]) is not int
+                     or not 1 <= lease["device_epoch"] <= _MAX_GENERATION))):
             raise CoreDenied("lease_record_invalid")
         try:
             issued, authorized, until = (_dt(lease[key]) for key in
@@ -347,14 +352,19 @@ class RuntimeCore:
             if type(row["current_generation"]) is not int or not 1 <= row["current_generation"] <= _MAX_GENERATION:
                 raise CoreDenied("lease_record_invalid")
 
-    def _retire_restarted_digital_renewals(self, db: sqlite3.Connection) -> None:
+    def _retire_restarted_renewals(self, db: sqlite3.Connection) -> None:
         for row in db.execute("SELECT record FROM leases").fetchall():
             lease = json.loads(row["record"])
             if lease["status"] != "active" or not self._opt_in_record(lease):
                 continue
             edge = self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",
                                          (lease["edge_id"],)).fetchone(), "edge")
-            if edge["execution_class"] != "digital":
+            slot = self._need(db.execute("SELECT * FROM device_slots WHERE edge_id=?",
+                                         (lease["edge_id"],)).fetchone(), "device_slot")
+            session = self._session(db, lease["session_id"])
+            if (session["edge_id"] != lease["edge_id"] or edge["boot_id"] != lease["edge_boot_id"]
+                    or not self._renewal_slot_matches(edge, slot, lease["session_id"],
+                                                      lease.get("device_epoch"))):
                 raise CoreDenied("lease_record_invalid")
             self._revoke_lease(db, lease, "core_restarted", "operation_" + uuid4().hex)
 
@@ -581,6 +591,27 @@ class RuntimeCore:
         if session_id is not None and (slot['state']!='held' or slot['session_id']!=session_id):
             raise CoreDenied('device_busy' if slot['state']=='held' else 'device_not_acquired')
         return slot
+
+    @staticmethod
+    def _renewal_slot_matches(edge: sqlite3.Row, slot: sqlite3.Row, session_id: str,
+                              epoch: int | None) -> bool:
+        if edge["execution_class"] == "digital":
+            return epoch is None and slot["state"] == "free" and slot["device_epoch"] == 0
+        return (edge["execution_class"] == "physical"
+                and type(epoch) is int and 1 <= epoch <= _MAX_GENERATION
+                and slot["state"] == "held" and slot["session_id"] == session_id
+                and slot["device_epoch"] == epoch)
+
+    def _renewal_allowed(self, db: sqlite3.Connection, edge: sqlite3.Row, slot: sqlite3.Row,
+                         session_id: str, epoch: int | None) -> bool:
+        if not self._renewal_slot_matches(edge, slot, session_id, epoch):
+            return False
+        if edge["execution_class"] == "digital":
+            return True
+        # An active physical holder cannot have an unresolved suspension hold.
+        return (self._simulated_physical_boots.get(edge["edge_id"]) == edge["boot_id"]
+                and db.execute("SELECT 1 FROM device_hold_deadlines WHERE edge_id=?",
+                               (edge["edge_id"],)).fetchone() is None)
 
     def device_slot(self, edge_id: str) -> dict:
         """Reference slot snapshot, not confirmed physical control."""
@@ -1102,66 +1133,82 @@ class RuntimeCore:
 
     def register_edge(self, edge_id: str, edge_boot_id: str, supported_control_domains: list[str],
                       execution_class: str | None = None,
-                      acquire_principal_id: str | None = None) -> None:
+                      acquire_principal_id: str | None = None, *,
+                      simulated_physical_renewal: bool = False) -> None:
         """Trusted local provisioning, never an untrusted client registration.
 
         acquire_principal_id grants only device acquisition, independently of
         Session Policy. Relevant provisioning changes revoke and suspend
         Sessions; a held slot enters quarantine on boot, class or acquirer change.
+        simulated_physical_renewal is an explicit trusted-host assertion for
+        a simulator and this boot only. It is not hardware detection or certification.
         """
         if (not isinstance(edge_id,str) or not edge_id or not isinstance(edge_boot_id,str) or not edge_boot_id
             or not isinstance(supported_control_domains,list) or not supported_control_domains
             or any(not isinstance(x,str) or not x for x in supported_control_domains)
             or len(set(supported_control_domains))!=len(supported_control_domains)):
             raise CoreDenied("invalid_edge_registration")
+        if (type(simulated_physical_renewal) is not bool
+                or (simulated_physical_renewal and
+                    (type(execution_class) is not str or execution_class != "physical"))):
+            raise CoreDenied("renewal_mode_unsupported")
         execution_class='digital' if type(execution_class) is str and execution_class=='digital' else 'physical'
         if acquire_principal_id is not None and (not isinstance(acquire_principal_id,str) or not acquire_principal_id):
             raise CoreDenied('device_acquirer_unconfigured')
         if execution_class=='physical' and (not isinstance(acquire_principal_id,str) or not acquire_principal_id):
             raise CoreDenied('device_acquirer_unconfigured')
-        with self._transaction() as db:
-            previous=db.execute("SELECT boot_id,domains,execution_class,acquire_principal_id FROM edges WHERE edge_id=?",(edge_id,)).fetchone()
-            if previous is not None:
-                self._need(db.execute('SELECT edge_id FROM device_slots WHERE edge_id=?',
-                                      (edge_id,)).fetchone(),'device_slot')
-            elif any(db.execute(f'SELECT 1 FROM {table} WHERE edge_id=? LIMIT 1', (edge_id,)).fetchone()
-                     for table in ('device_slots', 'device_events', 'edge_boot_history',
-                                   'sessions', 'edge_outbox', 'device_operation_principals')):
-                # Retained authority/history without its Edge identity is not
-                # a new device. Do not assign a new boot to an orphaned slot.
-                raise CoreDenied('device_state_unverified')
-            boot_changed=previous is not None and previous["boot_id"]!=edge_boot_id
-            capabilities_changed=previous is not None and json.loads(previous["domains"])!=supported_control_domains
-            class_changed=previous is not None and previous['execution_class']!=execution_class
-            acquirer_changed=previous is not None and previous['acquire_principal_id']!=(acquire_principal_id or '')
-            if boot_changed and db.execute("SELECT 1 FROM edge_boot_history WHERE edge_id=? AND boot_id=?",
-                                           (edge_id,edge_boot_id)).fetchone():
-                raise CoreDenied("edge_boot_epoch_reused")
-            db.execute("INSERT OR IGNORE INTO edge_boot_history(edge_id,boot_id) VALUES(?,?)",(edge_id,edge_boot_id))
-            # Earlier installs addressed to an old boot must never be re-delivered.
-            if boot_changed:
-                db.execute("UPDATE edge_outbox SET acknowledged=1 WHERE edge_id=?",(edge_id,))
-            db.execute("INSERT INTO edges(edge_id,boot_id,domains,execution_class,acquire_principal_id) VALUES(?,?,?,?,?) ON CONFLICT(edge_id) DO UPDATE SET boot_id=excluded.boot_id, domains=excluded.domains,execution_class=excluded.execution_class,acquire_principal_id=excluded.acquire_principal_id",
-                       (edge_id,edge_boot_id,_json(supported_control_domains),execution_class,acquire_principal_id or ''))
-            db.execute("INSERT OR IGNORE INTO device_slots(edge_id,state,session_id,device_epoch,updated_at) VALUES(?,'free',NULL,0,?)",
-                       (edge_id,_stamp(self._now())))
-            if boot_changed or class_changed or capabilities_changed or acquirer_changed:
-                corr="operation_"+uuid4().hex
-                slot=db.execute('SELECT * FROM device_slots WHERE edge_id=?',(edge_id,)).fetchone()
-                if slot['state']=='transferring' or (slot['state']=='held' and (boot_changed or class_changed or acquirer_changed)):
-                    reason='edge_restarted' if boot_changed else ('edge_reclassified' if class_changed else ('acquirer_changed' if acquirer_changed else 'edge_capabilities_changed'))
-                    db.execute("UPDATE device_slots SET state='quarantined',reason=?,updated_at=? WHERE edge_id=?",
-                               (reason,_stamp(self._now()),edge_id))
-                    db.execute("DELETE FROM device_hold_deadlines WHERE edge_id=?", (edge_id,))
-                    self._device_audit(db,edge_id,'quarantined',reason,corr,
-                                       session_id=slot['session_id'])
-                reason="edge_restarted" if boot_changed else ("edge_reclassified" if class_changed else ("acquirer_changed" if acquirer_changed else "edge_capabilities_changed"))
-                # Provisioning changes invalidate previously issued scoped authority.
-                sessions=db.execute("SELECT * FROM sessions WHERE edge_id=?",(edge_id,)).fetchall()
-                for session in sessions:
-                    self._revoke_session(db,session["session_id"],reason,corr)
-                    if session["status"] in ("active","ready"):
-                        self._suspend(db,session,reason,corr)
+        # Serialize provisioning and local enrollment through the transaction commit.
+        with self._operation_lock:
+            with self._transaction() as db:
+                previous=db.execute("SELECT boot_id,domains,execution_class,acquire_principal_id FROM edges WHERE edge_id=?",(edge_id,)).fetchone()
+                if previous is not None:
+                    self._need(db.execute('SELECT edge_id FROM device_slots WHERE edge_id=?',
+                                          (edge_id,)).fetchone(),'device_slot')
+                elif any(db.execute(f'SELECT 1 FROM {table} WHERE edge_id=? LIMIT 1', (edge_id,)).fetchone()
+                         for table in ('device_slots', 'device_events', 'edge_boot_history',
+                                       'sessions', 'edge_outbox', 'device_operation_principals')):
+                    # Retained authority/history without its Edge identity is not
+                    # a new device. Do not assign a new boot to an orphaned slot.
+                    raise CoreDenied('device_state_unverified')
+                boot_changed=previous is not None and previous["boot_id"]!=edge_boot_id
+                capabilities_changed=previous is not None and json.loads(previous["domains"])!=supported_control_domains
+                class_changed=previous is not None and previous['execution_class']!=execution_class
+                acquirer_changed=previous is not None and previous['acquire_principal_id']!=(acquire_principal_id or '')
+                if boot_changed and db.execute("SELECT 1 FROM edge_boot_history WHERE edge_id=? AND boot_id=?",
+                                               (edge_id,edge_boot_id)).fetchone():
+                    raise CoreDenied("edge_boot_epoch_reused")
+                db.execute("INSERT OR IGNORE INTO edge_boot_history(edge_id,boot_id) VALUES(?,?)",(edge_id,edge_boot_id))
+                # Earlier installs addressed to an old boot must never be re-delivered.
+                if boot_changed:
+                    db.execute("UPDATE edge_outbox SET acknowledged=1 WHERE edge_id=?",(edge_id,))
+                db.execute("INSERT INTO edges(edge_id,boot_id,domains,execution_class,acquire_principal_id) VALUES(?,?,?,?,?) ON CONFLICT(edge_id) DO UPDATE SET boot_id=excluded.boot_id, domains=excluded.domains,execution_class=excluded.execution_class,acquire_principal_id=excluded.acquire_principal_id",
+                           (edge_id,edge_boot_id,_json(supported_control_domains),execution_class,acquire_principal_id or ''))
+                db.execute("INSERT OR IGNORE INTO device_slots(edge_id,state,session_id,device_epoch,updated_at) VALUES(?,'free',NULL,0,?)",
+                           (edge_id,_stamp(self._now())))
+                enrollment_changed = (self._simulated_physical_boots.get(edge_id) == edge_boot_id
+                                      and not simulated_physical_renewal)
+                if boot_changed or class_changed or capabilities_changed or acquirer_changed or enrollment_changed:
+                    corr="operation_"+uuid4().hex
+                    slot=db.execute('SELECT * FROM device_slots WHERE edge_id=?',(edge_id,)).fetchone()
+                    if slot['state']=='transferring' or (slot['state']=='held' and (boot_changed or class_changed or acquirer_changed)):
+                        reason='edge_restarted' if boot_changed else ('edge_reclassified' if class_changed else ('acquirer_changed' if acquirer_changed else 'edge_capabilities_changed'))
+                        db.execute("UPDATE device_slots SET state='quarantined',reason=?,updated_at=? WHERE edge_id=?",
+                                   (reason,_stamp(self._now()),edge_id))
+                        db.execute("DELETE FROM device_hold_deadlines WHERE edge_id=?", (edge_id,))
+                        self._device_audit(db,edge_id,'quarantined',reason,corr,
+                                           session_id=slot['session_id'])
+                    reason="edge_restarted" if boot_changed else ("edge_reclassified" if class_changed else ("acquirer_changed" if acquirer_changed else
+                              ("edge_capabilities_changed" if capabilities_changed else "simulation_renewal_disabled")))
+                    # Provisioning changes invalidate previously issued scoped authority.
+                    sessions=db.execute("SELECT * FROM sessions WHERE edge_id=?",(edge_id,)).fetchall()
+                    for session in sessions:
+                        self._revoke_session(db,session["session_id"],reason,corr)
+                        if session["status"] in ("active","ready"):
+                            self._suspend(db,session,reason,corr)
+            if simulated_physical_renewal:
+                self._simulated_physical_boots[edge_id] = edge_boot_id
+            else:
+                self._simulated_physical_boots.pop(edge_id, None)
 
     def provision_grant(self, grant: dict) -> None:
         """Trusted local admin input ONLY; no automatic acceptance of arbitrary client Grants."""
@@ -1362,8 +1409,9 @@ class RuntimeCore:
             edge=self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",(session["edge_id"],)).fetchone(),"edge")
             slot=self._device_guard(db,session['edge_id'],
                                     session_id if edge['execution_class']=='physical' else None)
-            if renewable and (mode != "autonomous" or edge["execution_class"] != "digital"
-                              or slot["state"] != "free" or slot["device_epoch"] != 0):
+            epoch = slot["device_epoch"] if edge["execution_class"] == "physical" else None
+            if renewable and (mode != "autonomous"
+                              or not self._renewal_allowed(db, edge, slot, session_id, epoch)):
                 raise CoreDenied("renewal_mode_unsupported")
             if control_domain not in json.loads(edge["domains"]):
                 raise CoreDenied("domain_unsupported")
@@ -1380,7 +1428,8 @@ class RuntimeCore:
             counter = db.execute("SELECT current_generation FROM lease_generations WHERE session_id=? AND control_domain=?",
                                  (session_id, control_domain)).fetchone()
             current = counter[0] if counter else 0
-            if previous and previous[0]["generation"] != current:
+            if previous and (type(previous[0].get("generation")) is not int
+                             or previous[0]["generation"] != current):
                 raise CoreDenied("lease_record_invalid")
             if type(current) is not int or current < 0 or current > _MAX_GENERATION:
                 raise CoreDenied("lease_record_invalid")
@@ -1421,7 +1470,7 @@ class RuntimeCore:
 
     def renew_lease(self, lease_id: str, authenticated_controller_id: str, *,
                     expected_installation_sequence: int) -> dict:
-        """Authorize one opt-in digital renewal; Edge delivery remains separate."""
+        """Authorize one opt-in reference renewal; Edge delivery remains separate."""
         if not isinstance(lease_id, str) or not lease_id:
             raise CoreDenied("unknown_lease")
         if not isinstance(authenticated_controller_id, str) or not authenticated_controller_id:
@@ -1480,8 +1529,8 @@ class RuntimeCore:
             edge = self._need(db.execute("SELECT * FROM edges WHERE edge_id=?",
                                          (lease["edge_id"],)).fetchone(), "edge")
             slot = self._device_guard(db, lease["edge_id"])
-            if (edge["execution_class"] != "digital" or edge["boot_id"] != lease["edge_boot_id"]
-                    or slot["state"] != "free" or slot["device_epoch"] != 0
+            if (edge["boot_id"] != lease["edge_boot_id"]
+                    or not self._renewal_allowed(db, edge, slot, lease["session_id"], lease.get("device_epoch"))
                     or lease["control_domain"] not in json.loads(edge["domains"])):
                 raise CoreDenied("renewal_mode_unsupported")
             scope = self._lease_records(db, lease["session_id"], domain=lease["control_domain"])
@@ -1509,6 +1558,7 @@ class RuntimeCore:
                 "installation_sequence": updated["installation_sequence"], "lease_id": lease_id,
                 "controller_id": authenticated_controller_id, "lease_valid_until": updated["valid_until"],
                 "max_local_ttl_ms": lease["max_local_ttl_ms"],
+                **({"device_epoch": lease["device_epoch"]} if "device_epoch" in lease else {}),
             })
             self._audit(db, lease["session_id"], "lease.renewed", "operation_" + uuid4().hex,
                         lease_id=lease_id, controller_id=authenticated_controller_id,
@@ -1525,7 +1575,8 @@ class RuntimeCore:
                               "session_policy_version": policy["version"],
                               "compliance_policy_id": compliance["policy_id"],
                               "compliance_policy_version": compliance["version"],
-                              "outcome": "core_authorized"})
+                              "outcome": "core_authorized",
+                              **({"device_epoch": lease["device_epoch"]} if "device_epoch" in lease else {})})
             return updated
 
     def revoke_grant(self, grant_id: str) -> None:
