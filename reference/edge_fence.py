@@ -320,6 +320,17 @@ class EdgeFenceState:
             already_seen.add(envelope["command_id"])
             return True, "accepted"
 
+    def observe_authorities(self) -> dict[tuple[str, str], Watermark]:
+        """Observe retirement/expiry without consuming a command or granting authority."""
+        with self._lock:
+            sample = self._clock_sample()
+            if sample is not None:
+                _, wall, after = sample
+                for key, mark in self._marks.items():
+                    if mark.kind == "edge.authority_install":
+                        self._expiry_denial(key, wall, after)
+            return dict(self._marks)
+
     def snapshot(self, session_id: str, control_domain: str) -> Watermark | None:
         with self._lock:
             return self._marks.get((session_id, control_domain))

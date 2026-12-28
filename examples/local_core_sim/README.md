@@ -20,7 +20,9 @@ The authority link checks the configured channel and Edge boot and exchanges
 heartbeats. Launcher control endpoints permit different directions and frame
 types. The probe reports separate worker PIDs, completed heartbeats, and an
 explicit command refusal. It uses no listening service or network credentials.
-The same probe runs in the test suite on Windows and Linux.
+The transport probe is included in the test suite for Windows and Linux.
+The Local Core integration below has been verified on Linux; its Windows
+execution remains to be verified.
 
 ## Boundary and limits
 
@@ -49,7 +51,7 @@ authority replay. Application frames decoded during a pump that ends in a
 terminal fault are withheld. Authority updates allow one outstanding message;
 a receipt must match the request and outbox identifier and cannot precede
 transmission. A rejection terminates the channel and preserves its diagnostic
-result separately. The later Core integration must validate current authority,
+result separately. The Core integration below must validate current authority,
 apply durable acknowledgement only to the appropriate positive result, and
 handle pending revocations and unresolved outcomes. Transport code alone
 does not satisfy those Runtime requirements.
@@ -57,3 +59,30 @@ does not satisfy those Runtime requirements.
 No dependency on MuJoCo, ROS, a Marketplace service or real hardware is
 introduced. This example does not establish production transport security,
 hardware timing, verified fencing, transfer or safe-state behavior.
+
+## Local Core and simulated actions
+
+After installing the reference requirements, run:
+
+```sh
+python -m examples.local_core_sim.simulator
+python -m unittest discover -s tests -p test_local_core_sim.py -v
+```
+
+The integration uses a temporary SQLite Core and an actual EdgeFenceState in
+separate spawned processes. A fixed local controller acquires two renewable
+Autonomous control domains for a simulated physical Edge. The launcher requests
+three renewals per domain; the same Lease, generation and device epoch remain,
+while installation sequence increases. Every issuance/renewal has a distinct
+Core decision and a correlated positive Edge delivery result before the next
+controller request. The simulated adapter reports queue, acceptance, start and
+completion separately; it supports only a greeting and a symbolic gesture.
+At the end, Core revokes control and a subsequent command is denied.
+
+The host clock guard samples UTC against monotonic time and shares a sticky
+fault flag. Edge independently observes installed authorities while idle. The
+adapter does not execute physical actions, and a delivery acknowledgement is
+not proof of physical stop, drain, fence or release. No network service,
+external client authentication, WAN simulation, reconnection, real clock
+assurance or OEM integration is included. The temporary experiment does not
+test restart/recovery or all offline fault cases.
