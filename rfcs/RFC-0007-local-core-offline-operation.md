@@ -1,6 +1,6 @@
 # RFC-0007: Local Core Architecture and Bounded Offline Operation
 
-**Status:** Draft  
+**Status:** Accepted  
 **Date:** 2026-12-28  
 **Target:** v0.1 experimental reference implementation  
 **Scope Issue:** [Issue #17](https://github.com/twin-runtime/twin-runtime/issues/17)  
